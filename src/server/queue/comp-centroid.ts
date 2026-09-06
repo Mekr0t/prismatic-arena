@@ -60,6 +60,14 @@ export const PROFILE_MIN_RATE = num(process.env.CENTROID_PROFILE_MIN_RATE, 0.15)
  *  split it off, and both were wrong). */
 export const CORE_RATE = num(process.env.CENTROID_CORE_RATE, 0.8);
 
+/** Rate at which a unit counts toward the core that COLLAPSE compares.
+ *
+ *  Deliberately looser than CORE_RATE and NOT the same number: a bigger core is
+ *  a bigger Jaccard denominator, so raising this makes collapse fire more
+ *  readily. See the measurement in the design doc before changing it — this is
+ *  the knob that decides how many lines exist. */
+export const COLLAPSE_CORE_RATE = num(process.env.CENTROID_COLLAPSE_CORE, 0.5);
+
 /** Backstop so a pathological input cannot spin the worker. Set above what the
  *  data needs: master_plus settles at 26 iterations, and a cap of 15 silently
  *  returned a half-settled election (197 lines instead of 192) that looked like
@@ -206,6 +214,10 @@ export interface ConvergeOptions {
   assignBar?: number;
   profileMinRate?: number;
   maxIterations?: number;
+  /** Rate at which a unit counts toward the core the COLLAPSE compares. Its own
+   *  knob only so the two candidate values can be measured against live data;
+   *  see `COLLAPSE_CORE_RATE`. */
+  collapseCore?: number;
 }
 
 const sortRates = (units: UnitRate[]): UnitRate[] =>
@@ -262,6 +274,7 @@ export function bestProfile(
  */
 export function convergeCentroids(groups: readonly BoardGroup[], opts: ConvergeOptions = {}): ConvergeResult {
   const sep = opts.minSeparation ?? MIN_SEPARATION;
+  const collapseAt = opts.collapseCore ?? COLLAPSE_CORE_RATE;
   const bar = opts.assignBar ?? ASSIGN_BAR;
   const minRate = opts.profileMinRate ?? PROFILE_MIN_RATE;
   const maxIter = opts.maxIterations ?? MAX_ITERATIONS;
@@ -308,7 +321,7 @@ export function convergeCentroids(groups: readonly BoardGroup[], opts: ConvergeO
     const collapsedCores: Set<string>[] = [];
     for (const p of recomputed) {
       const core = new Set<string>();
-      for (const { characterId, rate } of p) if (rate >= 0.5) core.add(characterId);
+      for (const { characterId, rate } of p) if (rate >= collapseAt) core.add(characterId);
       if (collapsedCores.some((c) => jaccard(core, c) >= sep)) continue;
       collapsed.push(p);
       collapsedCores.push(core);
