@@ -305,6 +305,22 @@ test('trait counts come from the BOARD, so the chips can never contradict the na
   assert.equal(headlineTrait(['Malphite', 'Azir'], statics()), 'Blackthorn');
 });
 
+test('a unit that counts as two of a trait counts as two', () => {
+  // Set 18's Elder Dragon is two Riftbeasts, so a board fielding six Riftbeast
+  // units activates seven. Riot's own participant_traits already accounts for
+  // this, which is why only the paths that count units themselves need it.
+  const s = statics();
+  const doubled: NameStatics = {
+    ...s,
+    unitTraitCounts: new Map([['Kennen', new Map([['Executioner', 2]])]]),
+  };
+  const board = ['Kennen', 'Soraka'];
+  assert.equal(traitCounts(board, s).get('Executioner'), 2);
+  assert.equal(traitCounts(board, doubled).get('Executioner'), 3);
+  // Only the trait it names: Kennen's Inferno is still worth one.
+  assert.equal(traitCounts(board, doubled).get('Inferno'), 1);
+});
+
 test('a higher breakpoint beats a lower one, and 3/3 beats 2/2 at equal style', () => {
   const s = statics();
   assert.equal(headlineTrait(['Azir', 'Yunara', 'Soraka', 'Kennen'], s), 'Executioner'); // style 5 at 4

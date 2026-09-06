@@ -3,7 +3,9 @@ import type { PoolClient } from 'pg';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { PLATFORMS, superRegionForPlatform } from '@/config/regions';
 import { tiersAtOrAbove } from '@/config/rank-buckets';
+import { traitContribution } from '@/server/set-config';
 import { MIN_BOARD_UNITS, isEmblemItem } from '../comp-signature';
+import { completedBuild, displayBuild } from '@/server/item-filters';
 import {
   BOARD_ITEM_RATE,
   BOARD_MIN_RATE,
@@ -74,10 +76,11 @@ interface ScannedBoard {
   tier: string | null;
   /** Units carrying ≥2 non-emblem items — the naming scheme's carry evidence. */
   itemised: string[];
-  /** Per-unit star and completed items, kept ONLY for the electing pass — the
+  /** Per-unit star and RAW item ids, kept ONLY for the electing pass — the
    *  example board is built from those boards, and carrying this for all 250k
    *  boards of a patch would be the heap blow-up cluster.ts was rewritten to
-   *  avoid. */
+   *  avoid. Raw, because what counts as a BUILD is `completedBuild`'s ruling
+   *  and the carry test's emblem filter is a different question. */
   detail?: Map<string, { star: number; items: string[] }>;
 }
 
@@ -104,7 +107,7 @@ function buildExampleBoard(centroid: Centroid, members: readonly ScannedBoard[])
 
     let fielded = 0;
     let threeStar = 0;
-    let itemised = 0;
+    let built = 0;
     const buildTally = new Map<string, { items: string[]; n: number }>();
 
     for (const b of members) {
@@ -112,19 +115,24 @@ function buildExampleBoard(centroid: Centroid, members: readonly ScannedBoard[])
       if (!d) continue;
       fielded += 1;
       if (d.star >= 3) threeStar += 1;
-      if (d.items.length >= 2) {
-        itemised += 1;
-        const key = [...d.items].sort().join('|');
-        const hit = buildTally.get(key);
-        if (hit) hit.n += 1;
-        else buildTally.set(key, { items: [...d.items].sort(), n: 1 });
-      }
+      // FULL builds only, and only they vote. A partial set counted as
+      // itemisation put two items on a unit whose players finish three.
+      const build = completedBuild(d.items);
+      if (!build) continue;
+      built += 1;
+      const key = build.join('|');
+      const hit = buildTally.get(key);
+      if (hit) hit.n += 1;
+      else buildTally.set(key, { items: build, n: 1 });
     }
     if (fielded === 0) continue;
 
     let items: string[] = [];
-    if (itemised / fielded >= BOARD_ITEM_RATE && buildTally.size > 0) {
-      items = [...buildTally.values()].sort((a, b) => b.n - a.n || (a.items[0] < b.items[0] ? -1 : 1))[0].items;
+    if (built / fielded >= BOARD_ITEM_RATE) {
+      const tally = [...buildTally.values()]
+        .map((b) => ({ items: b.items, boards: b.n }))
+        .sort((a, b) => b.boards - a.boards || (a.items[0] < b.items[0] ? -1 : 1));
+      items = displayBuild(tally, built)?.items ?? [];
     }
     out.push({
       characterId,
@@ -159,11 +167,20 @@ async function loadStatics(client: PoolClient, setNumber: number): Promise<{
   const unitTraits = new Map<string, string[]>();
   const unitNames = new Map<string, string>();
   const unitCosts = new Map<string, number>();
+  // Only the exceptions, so an ordinary unit costs nothing to look up.
+  const unitTraitCounts = new Map<string, Map<string, number>>();
   for (const r of u.rows) {
     costs.set(r.character_id, r.cost ?? 0);
     unitTraits.set(r.character_id, r.trait_ids ?? []);
     unitNames.set(r.character_id, r.name);
     unitCosts.set(r.character_id, r.cost ?? 0);
+    for (const t of r.trait_ids ?? []) {
+      const n = traitContribution(setNumber, r.character_id, t);
+      if (n === 1) continue;
+      const m = unitTraitCounts.get(r.character_id) ?? new Map<string, number>();
+      m.set(t, n);
+      unitTraitCounts.set(r.character_id, m);
+    }
   }
 
   const t = await client.query<{ trait_id: string; name: string; breakpoints: unknown }>(
@@ -181,7 +198,10 @@ async function loadStatics(client: PoolClient, setNumber: number): Promise<{
     );
   }
 
-  return { statics: { unitTraits, unitNames, traitNames, traitBreakpoints, unitCosts }, costs };
+  return {
+    statics: { unitTraits, unitTraitCounts, unitNames, traitNames, traitBreakpoints, unitCosts },
+    costs,
+  };
 }
 
 /**
@@ -246,15 +266,15 @@ async function scanBoards(
         byPart.set(row.participant_id, e);
       }
       e.units.add(row.character_id);
-      const items = (row.item_ids ?? []).filter((it) => !isEmblemItem(it));
-      if (items.length >= 2) e.itemised.add(row.character_id);
+      const raw = row.item_ids ?? [];
+      if (raw.filter((it) => !isEmblemItem(it)).length >= 2) e.itemised.add(row.character_id);
       if (e.detail) {
         // A duplicate copy is still one unit; keep the best-equipped, then the
         // higher star, which is the copy a player would call "theirs".
         const prev = e.detail.get(row.character_id);
         const star = row.star_tier ?? 1;
-        if (!prev || items.length > prev.items.length || (items.length === prev.items.length && star > prev.star)) {
-          e.detail.set(row.character_id, { star, items });
+        if (!prev || raw.length > prev.items.length || (raw.length === prev.items.length && star > prev.star)) {
+          e.detail.set(row.character_id, { star, items: [...raw] });
         }
       }
     }

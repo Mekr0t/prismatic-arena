@@ -401,6 +401,11 @@ export interface TraitBreakpoint {
 export interface NameStatics {
   /** character id → trait ids. */
   unitTraits: ReadonlyMap<string, readonly string[]>;
+  /** character id → the traits it counts as MORE THAN ONE of, and how many.
+   *  Only the exceptions, the way `PlannerUnit.traitCounts` carries them: set
+   *  18's Elder Dragon is two Riftbeasts, so a board fielding six Riftbeast
+   *  units activates seven. Absent map or absent entry means one. */
+  unitTraitCounts?: ReadonlyMap<string, ReadonlyMap<string, number>>;
   /** character id → display name. */
   unitNames: ReadonlyMap<string, string>;
   /** trait id → display name. */
@@ -441,8 +446,9 @@ export function isMarkerTrait(breakpoints: readonly TraitBreakpoint[] | undefine
 export function traitCounts(board: readonly string[], statics: NameStatics): Map<string, number> {
   const counts = new Map<string, number>();
   for (const characterId of board) {
+    const multi = statics.unitTraitCounts?.get(characterId);
     for (const t of statics.unitTraits.get(characterId) ?? []) {
-      counts.set(t, (counts.get(t) ?? 0) + 1);
+      counts.set(t, (counts.get(t) ?? 0) + (multi?.get(t) ?? 1));
     }
   }
   return counts;

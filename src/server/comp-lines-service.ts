@@ -1,6 +1,7 @@
 import { query } from '@/lib/db';
 import { getCatalog } from './static-data';
 import { styleAtUnits } from './comps-example-team';
+import { traitContribution } from './set-config';
 import { tiersAtOrAbove } from '@/config/rank-buckets';
 import { computeMetrics, tierCutoffs, tierForScore } from './queue/comp-stats-math';
 import type {
@@ -128,10 +129,14 @@ export function buildExampleTeam(
   // Traits are DERIVED from the board rather than stored: the board is the
   // authority on what this line fields, and a stored trait list could disagree
   // with it after a re-election.
+  // A unit can count as more than one of a trait — set 18's Elder Dragon is two
+  // Riftbeasts — so the chips ask `traitContribution` rather than adding 1.
+  // Riot's own `participant_traits` already accounts for this, which is why the
+  // legacy path never needed it and this one does.
   const counts = new Map<string, number>();
   for (const u of units) {
     for (const t of unitTraits.get(u.characterId) ?? []) {
-      counts.set(t, (counts.get(t) ?? 0) + 1);
+      counts.set(t, (counts.get(t) ?? 0) + traitContribution(cat.setNumber, u.characterId, t));
     }
   }
   const traits = [...counts.entries()]

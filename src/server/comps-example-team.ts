@@ -14,7 +14,7 @@
 import { query } from '@/lib/db';
 import { regionCodesFor } from '@/config/regions';
 import { getCatalog } from './static-data';
-import { COMPONENT_ITEMS, isRngAcquiredItem } from './item-filters';
+import { COMPONENT_ITEMS, isRngAcquiredItem, isThievesGloves } from './item-filters';
 import { resolveVariants, pickVariants } from './variant-resolve';
 import type {
   ExampleItemVM,
@@ -96,9 +96,6 @@ export const EMPTY_TEAM: ExampleTeamVM = { units: [], traits: [] };
 // NOT in it (finished items, radiants, artifacts, trait emblems) counts as
 // completed.
 
-// Thief's Gloves equips 2 random items and occupies all 3 slots — when present
-// the other "items" are ephemeral randoms that don't represent a real build.
-const THIEVES_GLOVES_ID = 'TFT_Item_ThiefsGloves';
 
 // ── Public input shape ────────────────────────────────────────────────────────
 
@@ -421,9 +418,8 @@ export async function loadExampleTeams(
           }
           if (best) {
             // ThievesGloves occupies all 3 slots with random items — only show it.
-            const ids = best.items.includes(THIEVES_GLOVES_ID)
-              ? [THIEVES_GLOVES_ID]
-              : best.items.slice(0, EX_ITEM_CAP);
+            const gloves = best.items.find(isThievesGloves);
+            const ids = gloves ? [gloves] : best.items.slice(0, EX_ITEM_CAP);
             items = ids.map((id) => {
               const it = cat.item(id);
               return { itemId: it.itemId, name: it.name, iconUrl: it.iconUrl };

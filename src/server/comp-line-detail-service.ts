@@ -5,6 +5,7 @@ import { regionCodesFor } from '@/config/regions';
 import { TIER_ORDER, tiersAtOrAbove } from '@/config/rank-buckets';
 import { computeMetrics, tierCutoffs, tierForScore } from './queue/comp-stats-math';
 import { BOARD_ITEM_RATE } from './queue/comp-centroid';
+import { COMPONENT_ITEMS, THIEVES_GLOVES_RE, displayBuild } from './item-filters';
 import { buildExampleTeam, lineIdFromKey, lineKey, unitTraitMap } from './comp-lines-service';
 import type {
   CompDetailVM,
@@ -53,6 +54,18 @@ function tiersForScope(scope: string | undefined): { scope: string; tiers: strin
     ? { scope: `${floor}+`, tiers }
     : { scope: DEFAULT_SCOPE, tiers: tiersAtOrAbove(DEFAULT_SCOPE.slice(0, -1)) };
 }
+
+/** Completed items are everything that is not a base component — the shared
+ *  `COMPONENT_ITEMS` ruling, passed to SQL rather than restated in it. */
+const COMPONENTS = [...COMPONENT_ITEMS];
+/** Three finished items, or Thief's Gloves, which occupies all three slots by
+ *  itself. Mirrors `completedBuild` — the two must agree, because one decides
+ *  which units the page says are itemised and the other decides what it shows.
+ *  `$6` = components, `$7` = the completed-item floor, `$8` = the gloves. */
+const COMPLETE_BUILD = `(
+  (SELECT COUNT(*) FROM unnest(pu.item_ids) x WHERE NOT (x = ANY($6::text[]))) >= $7
+  OR EXISTS (SELECT 1 FROM unnest(pu.item_ids) x WHERE x ~* $8))`;
+const BUILD_ARGS = [COMPONENTS, 3, THIEVES_GLOVES_RE.source] as const;
 
 const numOr = (v: unknown, d = 0): number => {
   const n = Number(v);
@@ -155,9 +168,7 @@ export async function getLineDetail(
                 SUM(mp.placement)::text placement_sum,
                 COUNT(DISTINCT mp.id) FILTER (WHERE mp.placement <= 4)::int top4,
                 COUNT(DISTINCT mp.id) FILTER (WHERE mp.placement = 1)::int wins,
-                COUNT(DISTINCT mp.id) FILTER (
-                  WHERE (SELECT COUNT(*) FROM unnest(pu.item_ids) x
-                          WHERE x !~* 'Emblem') >= 2)::int itemised,
+                COUNT(DISTINCT mp.id) FILTER (WHERE ${COMPLETE_BUILD})::int itemised,
                 MODE() WITHIN GROUP (ORDER BY pu.star_tier)::int modal_star
            FROM match_participants mp
            JOIN matches m ON m.match_id = mp.match_id
@@ -165,7 +176,7 @@ export async function getLineDetail(
           WHERE mp.line_id = $1 AND m.patch_id = $2 AND m.region = ANY($4::text[])
             AND mp.tier = ANY($3::text[]) AND m.queue_id = $5
           GROUP BY 1 ORDER BY 2 DESC`,
-        [lineId, line.patch_id, tiers, codes, RANKED_TFT_QUEUE_ID],
+        [lineId, line.patch_id, tiers, codes, RANKED_TFT_QUEUE_ID, ...BUILD_ARGS],
       ),
       query<{ character_id: string; star_tier: number; boards: number; placement_sum: string }>(
         `SELECT pu.character_id, pu.star_tier,
@@ -235,30 +246,32 @@ export async function getLineDetail(
       // which itemises any unit whose own players build one; asking here only
       // about `carries` showed two itemised units beside the list's five.
       //
-      // Emblems are stripped before the >= 2 test, mirroring `isEmblemItem` —
-      // a worn emblem is a trait decision, not a build. The window keeps the
-      // four biggest sets per unit so widening the scope cannot return a row
-      // per exotic three-item combination in the field.
+      // FULL builds only, and Thief's Gloves collapsed to itself before the
+      // vote — the same `completedBuild` ruling the stored board applies.
+      // Grouping raw sets let a two-item combination outvote every individual
+      // three-item build, and left the gloves standing beside two randoms.
       query<{ character_id: string; items: string[]; boards: number; placement_sum: string }>(
         `WITH built AS (
            SELECT pu.character_id, mp.placement,
-                  (SELECT array_agg(x ORDER BY x) FROM unnest(pu.item_ids) x
-                    WHERE x !~* 'Emblem') AS items
+                  CASE WHEN EXISTS (SELECT 1 FROM unnest(pu.item_ids) x WHERE x ~* $8)
+                       THEN ARRAY[(SELECT x FROM unnest(pu.item_ids) x WHERE x ~* $8 LIMIT 1)]
+                       ELSE (SELECT array_agg(x ORDER BY x) FROM unnest(pu.item_ids) x
+                              WHERE NOT (x = ANY($6::text[]))) END AS items
              FROM match_participants mp
              JOIN matches m ON m.match_id = mp.match_id
              JOIN participant_units pu ON pu.participant_id = mp.id
             WHERE mp.line_id = $1 AND m.patch_id = $2 AND m.region = ANY($4::text[])
               AND mp.tier = ANY($3::text[]) AND m.queue_id = $5
+              AND ${COMPLETE_BUILD}
          ), sets AS (
            SELECT character_id, items, COUNT(*)::int boards, SUM(placement)::text placement_sum
-             FROM built WHERE COALESCE(array_length(items, 1), 0) >= 2
-            GROUP BY 1, 2
+             FROM built GROUP BY 1, 2
          )
          SELECT character_id, items, boards, placement_sum FROM (
            SELECT *, ROW_NUMBER() OVER (PARTITION BY character_id
                                         ORDER BY boards DESC, items) rn FROM sets
          ) t WHERE rn <= 4 ORDER BY boards DESC`,
-        [lineId, line.patch_id, tiers, codes, RANKED_TFT_QUEUE_ID],
+        [lineId, line.patch_id, tiers, codes, RANKED_TFT_QUEUE_ID, ...BUILD_ARGS],
       ),
       query<{ units: string[]; boards: number; placement_sum: string }>(
         `WITH per_board AS (
@@ -298,10 +311,14 @@ export async function getLineDetail(
     itemSets.set(r.character_id, arr);
   }
 
+  // The tile shows ONE build, chosen by the shared rule so it cannot disagree
+  // with the board the tier list renders. The panel below keeps board order,
+  // because a list whose percentages do not descend reads as broken.
+  const completeBoards = new Map(unitRows.map((r) => [r.character_id, r.itemised]));
   const modalItemsFor = (id: string): ExampleItemVM[] => {
-    const sets = itemSets.get(id);
-    if (!sets || sets.length === 0) return [];
-    return sets[0].items.map((it) => {
+    const best = displayBuild(itemSets.get(id) ?? [], completeBoards.get(id) ?? 0);
+    if (!best) return [];
+    return best.items.map((it) => {
       const meta = cat.item(it);
       return { itemId: it, name: meta.name, iconUrl: meta.iconUrl };
     });
