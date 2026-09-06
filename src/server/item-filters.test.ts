@@ -5,6 +5,7 @@ import {
   THIEVES_GLOVES_RE,
   completedBuild,
   displayBuild,
+  isAugmentId,
   isThievesGloves,
 } from './item-filters';
 
@@ -101,4 +102,32 @@ test('an RNG drop loses to a real build outright, however many boards it has', (
 
 test('with nothing to show, there is nothing to show', () => {
   assert.equal(displayBuild([], 0), null);
+});
+
+// ── augment vs equippable item ───────────────────────────────────────────────
+
+test('the augments LIST decides, not the id', () => {
+  // Set 18's augments do not contain the word at all, so the id-only rule kept
+  // 233 of them in the items table.
+  const lists = new Set(['DA_FocusedFire', 'DA_Kingslayer', 'DA_18_FloraFatalisAugment']);
+  assert.ok(isAugmentId('DA_FocusedFire', lists));
+  assert.ok(isAugmentId('DA_Kingslayer', lists));
+  assert.equal(isAugmentId('DA_BlueBuff', lists), false);
+});
+
+test('an EMBLEM is an equippable item however it was granted', () => {
+  // The reported bug: `DA_18_EmblemFloraFatalisAugment` is the emblem an
+  // augment grants — 7,788 boards carry it — and the id-only rule dropped it,
+  // so it rendered as an icon-less placeholder reading "DA 18 Emblem Flora
+  // Fatalis Augment".
+  const lists = new Set(['DA_18_FloraFatalisAugment']);
+  assert.equal(isAugmentId('DA_18_EmblemFloraFatalisAugment', lists), false);
+  assert.equal(isAugmentId('DA_18_EmblemFloraFatalis', lists), false);
+  // The augment of the same name is still an augment.
+  assert.ok(isAugmentId('DA_18_FloraFatalisAugment', lists));
+});
+
+test('the id regex still catches other sets’ augments, which the lists miss', () => {
+  assert.ok(isAugmentId('TFT13_Augment_Sorcerer', new Set()));
+  assert.ok(isAugmentId('TFT17_Augment_InvaderZed', new Set()));
 });

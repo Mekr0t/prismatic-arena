@@ -131,6 +131,27 @@ export function displayBuild<T extends { items: string[]; boards: number }>(
   });
 }
 
+/**
+ * Is this id an AUGMENT rather than an equippable item?
+ *
+ * The set's own augments list is authoritative; the id is not. Matching
+ * `/augment/i` on the id alone was wrong in both directions: it dropped
+ * `DA_18_EmblemFloraFatalisAugment` — an equippable emblem, granted by an
+ * augment rather than crafted from a Spatula, which 7,788 boards carry — so the
+ * site rendered it as an icon-less placeholder titled "DA 18 Emblem Flora
+ * Fatalis Augment"; and it kept 233 real set-18 augments (`DA_FocusedFire`,
+ * `DA_Kingslayer`, …), whose ids do not contain the word at all.
+ *
+ * The regex survives as a backstop for the 602 other-set augments the lists do
+ * not claim, minus emblems — an emblem is an equippable item however it was
+ * granted. Measured against every item id ever equipped in this database: not
+ * one appears in any set's augments list, so the list side drops nothing a
+ * board can carry.
+ */
+export function isAugmentId(apiName: string, augmentIds: ReadonlySet<string>): boolean {
+  return augmentIds.has(apiName) || (/augment/i.test(apiName) && !/emblem/i.test(apiName));
+}
+
 export const ITEM_JUNK =
   /Grant|Tutorial|Trainer|Encounter|Tooltip|Debug|Test|Placeholder|Consumable|Reforger|Remover|Duplicator|Magnetic|TacticianCrown|Choncc|Unstable|Component$/i;
 
