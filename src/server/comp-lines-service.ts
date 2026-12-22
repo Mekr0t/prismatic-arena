@@ -59,6 +59,7 @@ interface LineRow {
   name: string;
   slug: string;
   carries: string[];
+  hero_augment_unit: string | null;
   trait_id: string | null;
   core_units: string[];
   example_board: unknown;
@@ -213,7 +214,7 @@ export async function getLineTierList(q: TierListQuery = {}): Promise<TierListVM
   // would double-count every board.
   const verdictTiers = tiersAtOrAbove(VERDICT_FLOOR);
   const rows = await query<LineRow>(
-    `SELECT cl.id, cl.name, cl.slug, cl.carries, cl.trait_id, cl.core_units,
+    `SELECT cl.id, cl.name, cl.slug, cl.carries, cl.trait_id, cl.core_units, cl.hero_augment_unit,
             cl.example_board, cl.elected_boards,
             COALESCE(SUM(ls.n), 0)::int AS n,
             COALESCE(SUM(ls.placement_sum), 0)::text AS placement_sum,
@@ -288,7 +289,7 @@ export async function getLineTierList(q: TierListQuery = {}): Promise<TierListVM
         carries,
         keyTraits,
         dupUnits: [],
-        heroAugmentUnit: null,
+        heroAugmentUnit: r.hero_augment_unit ? cat.unit(r.hero_augment_unit).name : null,
         gatedUnits: [],
         emblems: [],
       },

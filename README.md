@@ -93,7 +93,7 @@ development key survives it. Widen it via the `CRAWL_*` variables in
 `.env` — they're all config, no code changes, or from the admin panel below.
 
 **Upgrading an existing install:** run `npm run db:migrate` **before** restarting
-the worker. The worker reads migrations 0027–0029; without them every crawl job
+the worker. The worker reads migrations 0027–0030; without them every crawl job
 fails at its settings read.
 
 ### Admin panel
