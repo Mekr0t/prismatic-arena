@@ -29,7 +29,10 @@ export function ActionForm({
   action, submitLabel, confirm, tone = 'default', disabled, className, children,
 }: Props) {
   const router = useRouter();
-  const [asking, setAsking] = useState(false);
+  // Holds the QUESTION that was asked, not a flag: if the confirm text changes
+  // underneath (a new preview, a new job count), the earlier yes no longer counts.
+  const [asked, setAsked] = useState<string | null>(null);
+  const asking = confirm !== undefined && asked === confirm;
   const [result, dispatch, pending] = useActionState(async (prev: ActionResult | null, form: FormData) => {
     const next = await action(prev, form);
     router.refresh();
@@ -39,10 +42,10 @@ export function ActionForm({
   function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (confirm && !asking) {
-      setAsking(true);
+      setAsked(confirm);
       return;
     }
-    setAsking(false);
+    setAsked(null);
     const form = new FormData(e.currentTarget);
     startTransition(() => dispatch(form));
   }
@@ -56,7 +59,7 @@ export function ActionForm({
           {pending ? 'Working…' : asking ? 'Confirm' : submitLabel}
         </button>
         {asking ? (
-          <button type="button" className="act-btn" onClick={() => setAsking(false)}>Cancel</button>
+          <button type="button" className="act-btn" onClick={() => setAsked(null)}>Cancel</button>
         ) : null}
       </div>
       <p className={`act-msg${result && !result.ok ? ' is-error' : ''}`} role="status">
