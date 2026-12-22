@@ -1,7 +1,9 @@
 import './env'; // MUST be first — loads .env AND validates it (see that file)
 import { Worker } from 'bullmq';
 import { redis } from '@/lib/redis';
-import { HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, type Heartbeat } from './worker-health';
+import {
+  HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, RESTART_EXIT_CODE, RESTART_KEY, type Heartbeat,
+} from './worker-health';
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
 import { withJobTracking, reconcileStuckJobs } from './job-tracking';
@@ -374,6 +376,15 @@ function pulse() {
   } satisfies Heartbeat);
   void redis.set(HEARTBEAT_KEY, lastBeat, 'EX', OFFLINE_SECONDS)
     .catch(err => console.error('[worker] heartbeat failed', err.message));
+  // Unsupervised, an exit would be permanent, so the request is left to expire.
+  if (process.env.WORKER_RESTARTS === undefined) return;
+  void redis.getdel(RESTART_KEY)
+    .then(command => {
+      if (command === null) return;
+      console.log('[worker] restart requested from admin — finishing running jobs first');
+      return shutdown(RESTART_EXIT_CODE);
+    })
+    .catch(err => console.error('[worker] restart check failed', err.message));
 }
 void Promise.all(consumers.map(w => w.waitUntilReady())).then(() => {
   if (stopping) return;
@@ -384,7 +395,7 @@ void Promise.all(consumers.map(w => w.waitUntilReady())).then(() => {
   process.exit(1);
 });
 
-async function shutdown(): Promise<void> {
+async function shutdown(exitCode = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   clearInterval(heartbeat);
@@ -394,12 +405,13 @@ async function shutdown(): Promise<void> {
   }
   await Promise.all(consumers.map(w => w.close()));
   await closeChain();
-  process.exit(0);
+  process.exit(exitCode);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Wrapped: a signal listener is called with the signal name, not an exit code.
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
 process.on('message', msg => { if (msg === 'shutdown') void shutdown(); });
-process.on('disconnect', shutdown);
+process.on('disconnect', () => void shutdown());
 
 console.log(
   '[worker] up — ladder-crawl + match-fetch + rank-resolve + cluster + rollup + merge + trend-tier + elect workers running' +

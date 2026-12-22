@@ -42,7 +42,12 @@ export async function previewPatchAction(form: FormData): Promise<PreviewState> 
 async function refreshStats(setNumber: number): Promise<string> {
   const kick = await kickPipeline(setNumber);
   if (kick.queued) return 'A pipeline pass is queued to rebuild the stats.';
-  const why = kick.reason === 'busy' ? 'The pipeline is busy' : 'Redis is unavailable';
+  const why = {
+    busy: 'The pipeline is busy',
+    paused: 'The pipeline is paused, so no pass was queued',
+    unavailable: 'Redis is unavailable',
+  }[kick.reason];
+  const when = kick.reason === 'paused' ? 'after you resume it' : 'when the pipeline is idle';
   let scoped: number | undefined;
   try {
     scoped = workerSet();
@@ -51,8 +56,10 @@ async function refreshStats(setNumber: number): Promise<string> {
   }
   // A scoped worker's scheduled passes never reach another set.
   return scoped !== undefined && scoped !== setNumber
-    ? `${why}, and scheduled passes only cover set ${scoped}. Apply again when the pipeline is idle to rebuild set ${setNumber}.`
-    : `${why}; stats refresh with the next scheduled pass.`;
+    ? `${why}, and scheduled passes only cover set ${scoped}. Apply again ${when} to rebuild set ${setNumber}.`
+    : kick.reason === 'paused'
+      ? `${why}; stats refresh with the next scheduled pass after you resume it.`
+      : `${why}; stats refresh with the next scheduled pass.`;
 }
 
 export async function applyPatchAction(

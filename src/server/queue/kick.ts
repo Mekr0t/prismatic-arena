@@ -1,28 +1,34 @@
 import Redis from 'ioredis';
 import { makeQueue, QUEUE } from './queues';
-import { CHAIN_HEAD, closeChain, downstreamBusy } from './chain';
+import { anyStagePaused, CHAIN_HEAD, closeChain, downstreamBusy } from './chain';
 
 // Running the derived-stats pipeline on demand, for admin actions that change
 // what the stats are computed from.
 
-export type KickResult = { queued: true } | { queued: false; reason: 'busy' | 'unavailable' };
+export type KickResult = { queued: true } | { queued: false; reason: 'busy' | 'paused' | 'unavailable' };
 
 /** BullMQ's connection waits forever for an unreachable Redis (that is what a
- *  worker wants), so a request has to find out for itself first. */
-async function assertRedis(): Promise<void> {
-  const probe = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
+ *  worker wants), so a request needs one of its own that gives up. */
+export async function withShortRedis<T>(fn: (redis: Redis) => Promise<T>): Promise<T> {
+  const client = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
     lazyConnect: true,
     connectTimeout: 2_000,
+    commandTimeout: 2_000,
     maxRetriesPerRequest: 0,
     retryStrategy: () => null,
   });
-  probe.on('error', () => {});
+  client.on('error', () => {});
   try {
-    await probe.connect();
-    await probe.ping();
+    await client.connect();
+    return await fn(client);
   } finally {
-    probe.disconnect();
+    client.disconnect();
   }
+}
+
+/** Throws when Redis is unreachable; call before touching a BullMQ queue. */
+export async function assertRedis(): Promise<void> {
+  await withShortRedis((client) => client.ping());
 }
 
 /**
@@ -46,6 +52,10 @@ export async function pipelineBusy(): Promise<boolean> {
 /** Queue one pipeline pass from the head, unless one is already on its way. */
 export async function kickPipeline(setNumber?: number): Promise<KickResult> {
   try {
+    await assertRedis();
+    // Before the busy check: a paused pipeline with a pending tick is not
+    // "busy", nothing in it will move until someone resumes it.
+    if (await anyStagePaused()) return { queued: false, reason: 'paused' };
     if (await pipelineBusy()) return { queued: false, reason: 'busy' };
     const head = makeQueue(QUEUE.cluster);
     try {

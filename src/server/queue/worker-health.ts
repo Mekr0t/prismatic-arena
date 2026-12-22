@@ -2,6 +2,14 @@ export const HEARTBEAT_SECONDS = 15;
 export const OFFLINE_SECONDS = HEARTBEAT_SECONDS * 3;
 export const HEARTBEAT_KEY = 'tft:worker:heartbeat';
 
+/** The admin's restart request. It expires, so one nobody consumed cannot
+ *  restart a worker that is started later. */
+export const RESTART_KEY = 'tft:worker:restart';
+export const RESTART_TTL_SECONDS = 60;
+/** Exit code for "start me again". The supervisor cannot import TS, so
+ *  scripts/worker-supervisor.mjs repeats it. */
+export const RESTART_EXIT_CODE = 75;
+
 export interface Heartbeat {
   pid: number;
   restarts: number | null;
