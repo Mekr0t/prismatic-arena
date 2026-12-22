@@ -400,11 +400,21 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
  */
 export async function releaseCrawlCandidate(puuid: string): Promise<void> {
   const { recrawlHours } = await getCrawlSettings();
+  await releaseCrawlCandidates([puuid], recrawlHours);
+}
+
+/** The same release for many players. The caller passes the window so it can
+ *  read the setting before doing anything it cannot undo. Returns how many
+ *  accounts were released. */
+export async function releaseCrawlCandidates(puuids: string[], recrawlHours: number): Promise<number> {
+  if (puuids.length === 0) return 0;
   const retryMinutes = envInt('CRAWL_FAILED_RETRY_MINUTES', 15);
-  await query(
+  const rows = await query(
     `UPDATE accounts
         SET last_crawled_at = now() - make_interval(hours => $2::int) + make_interval(mins => $3::int)
-      WHERE puuid = $1::text`,
-    [puuid, recrawlHours, retryMinutes],
+      WHERE puuid = ANY($1::text[])
+      RETURNING puuid`,
+    [puuids, recrawlHours, retryMinutes],
   );
+  return rows.length;
 }

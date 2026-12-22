@@ -17,6 +17,7 @@ process.env.RIOT_API_KEY = 'RGAPI-test-0000-0000-0000-000000000000';
 
 const { riot, RiotApiError } = await import('./index');
 const { redis } = await import('@/lib/redis');
+const { classifyStatus } = await import('./client');
 
 // `RiotApiError` arrives as a VALUE binding from the dynamic import above, so
 // it cannot be used as a type directly.
@@ -328,4 +329,13 @@ test('a missing API key fails before the network, not at Riot', async () => {
     process.env.RIOT_API_KEY = saved;
     restore();
   }
+});
+
+// ── usage telemetry ──────────────────────────────────────────────────────────
+
+test('each status counts toward its own api_usage column, and 404 toward none', () => {
+  assert.deepEqual(
+    [200, 404, 429, 400, 401, 403, 500, 503].map(classifyStatus),
+    [null, null, 'rate429', 'err400', 'errAuth', 'errAuth', 'err5xx', 'err5xx'],
+  );
 });
