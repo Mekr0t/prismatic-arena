@@ -24,7 +24,7 @@ import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { PLATFORMS, superRegionForPlatform } from '@/config/regions';
 
 export interface RollupJob {
-  /** Reserved for future patch/region scoping; the current rollup is a full recompute. */
+  /** A targeted rebuild must preserve all other sets. */
   setNumber?: number;
 }
 
@@ -38,14 +38,16 @@ export interface RollupJob {
 const SUPER_REGION_CODES = PLATFORMS.map((p) => p.toUpperCase());
 const SUPER_REGION_NAMES = PLATFORMS.map((p) => superRegionForPlatform(p));
 
-export async function runRollup(_job: RollupJob, ctx: JobContext): Promise<void> {
+export async function runRollup(job: RollupJob, ctx: JobContext): Promise<void> {
+  const set = job.setNumber ?? null;
+  const scope = '($1::int IS NULL OR patch_id IN (SELECT id FROM patches WHERE set_number = $1))';
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     try {
       // comp_stats — full rebuild. Sufficient stats per (comp, patch, region,
       // rank_bucket); rates and intervals are derived on read.
-      await client.query('DELETE FROM comp_stats');
+      await client.query(`DELETE FROM comp_stats WHERE ${scope}`, [set]);
       const statsRes = await client.query(
         `INSERT INTO comp_stats
            (comp_id, patch_id, region, rank_bucket,
@@ -67,25 +69,21 @@ export async function runRollup(_job: RollupJob, ctx: JobContext): Promise<void>
         WHERE mp.comp_id IS NOT NULL
           AND m.patch_id IS NOT NULL
           AND m.queue_id = $1
+          AND ($4::int IS NULL OR m.set_number = $4)
         GROUP BY mp.comp_id, m.patch_id, COALESCE(sr.super, m.region), mp.rank_bucket`,
-        [RANKED_TFT_QUEUE_ID, SUPER_REGION_CODES, SUPER_REGION_NAMES],
+        [RANKED_TFT_QUEUE_ID, SUPER_REGION_CODES, SUPER_REGION_NAMES, set],
       );
 
       // bucket_totals — play-rate denominator. Clustered ranked boards only, so
       // the sum of comp_stats.n over a bucket equals its total and play rates
       // sum to 1.
-      await client.query('DELETE FROM bucket_totals');
+      await client.query(`DELETE FROM bucket_totals WHERE ${scope}`, [set]);
       await client.query(
         `INSERT INTO bucket_totals (patch_id, region, rank_bucket, total_boards, computed_at)
-         SELECT m.patch_id, COALESCE(sr.super, m.region), mp.rank_bucket, count(*), now()
-         FROM match_participants mp
-         JOIN matches m ON m.match_id = mp.match_id
-         LEFT JOIN unnest($2::text[], $3::text[]) AS sr(code, super) ON sr.code = m.region
-        WHERE mp.comp_id IS NOT NULL
-          AND m.patch_id IS NOT NULL
-          AND m.queue_id = $1
-        GROUP BY m.patch_id, COALESCE(sr.super, m.region), mp.rank_bucket`,
-        [RANKED_TFT_QUEUE_ID, SUPER_REGION_CODES, SUPER_REGION_NAMES],
+         SELECT patch_id, region, rank_bucket, sum(n), now()
+         FROM comp_stats WHERE ${scope}
+         GROUP BY patch_id, region, rank_bucket`,
+        [set],
       );
 
       await client.query('COMMIT');

@@ -236,7 +236,7 @@ async function scanBoards(
         for (const it of u.item_ids ?? []) if (isEmblemItem(it)) emblems.push(keep(it));
       }
 
-      const identity = buildIdentity(sigUnits, emblems);
+      const identity = buildIdentity(sigUnits, emblems, p.set_number);
       if (!identity) continue; // < MIN_BOARD_UNITS real units → no comp_id
 
       const key = compKey(p.set_number, identity.signature);

@@ -12,6 +12,8 @@
 // explicitly went for, which the bucket split already treats as identity. It is
 // not a carry pick — there is no carry concept here anymore.
 
+import { playableCost } from '../set-config';
+
 const num = (v: string | undefined, fallback: number): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
@@ -72,8 +74,8 @@ function starBucket(u: SigUnit): string {
  * tokens — unit order never matters, and a duplicate-copy board (two of the same
  * unit) stays distinct from a single-copy one because tokens aren't deduped.
  */
-export function buildIdentity(units: SigUnit[], emblems: string[] = []): CompIdentity | null {
-  const real = units.filter((u) => u.cost >= 1 && u.cost <= 5);
+export function buildIdentity(units: SigUnit[], emblems: string[] = [], setNumber = 0): CompIdentity | null {
+  const real = units.filter((u) => playableCost(setNumber, u.cost));
   if (real.length < MIN_BOARD_UNITS) return null;
 
   const unitTokens = real.map((u) => `${u.characterId}:${starBucket(u)}`).sort();

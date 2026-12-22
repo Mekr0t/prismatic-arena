@@ -25,6 +25,8 @@ import type {
 
 type CatalogT = Awaited<ReturnType<typeof getCatalog>>;
 
+import { playableCost } from './set-config';
+
 // ── Trait style helpers ───────────────────────────────────────────────────────
 // Exported so comps-service.ts can reuse them for key-trait chips in
 // buildIdentity without creating a circular dependency.
@@ -57,7 +59,8 @@ export function styleAtUnits(
     // fall back to silver so the trait still renders.
     return breakpoints.length > 0 ? 0 : 2;
   }
-  return breakpointStyleToTier(raw);
+  // Catalog breakpoints have already been normalized to the UI's 1..4 scale.
+  return raw;
 }
 
 // ── Tunables (env-overridable) ────────────────────────────────────────────────
@@ -358,7 +361,7 @@ export async function loadExampleTeams(
         const freq = acc.boardsWithUnit / n;
         if (freq < EX_UNIT_MIN_FREQ) continue;
         const meta = cat.unit(characterId);
-        if (meta.cost > 5) continue; // drop summons (e.g. Bia & Bayin, cost 11)
+        if (!playableCost(cat.setNumber, meta.cost)) continue;
 
         // Modal copies-per-board, then the modal star shape within that — so a
         // unit usually fielded twice (duplicate augment) renders two tiles with

@@ -112,6 +112,14 @@ test('summons (cost > 5) and unknown-cost units are excluded entirely', () => {
   assert.ok(!id.coreUnits.includes('TFT17_Unknown'));
 });
 
+test('Unreal catalog includes playable seven-costs but unknown IDs still drop', () => {
+  const units = [...board(), u('DA_Sona19', 7), u('Unknown', 0)];
+  const id = buildIdentity(units, [], 19)!;
+  assert.ok(id.coreUnits.includes('DA_Sona19'));
+  assert.ok(!id.coreUnits.includes('Unknown'));
+  assert.ok(!buildIdentity(units, [], 18)!.coreUnits.includes('DA_Sona19'));
+});
+
 test('filtered units do not count toward the board-size floor', () => {
   const short = [
     ...board(MIN_BOARD_UNITS - 1),

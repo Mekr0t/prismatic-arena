@@ -938,10 +938,20 @@ const cachedTierList = unstable_cache(
 );
 
 /** Cached `getTierList`. Use this from pages; the uncached one from scripts. */
-export function getTierListCached(q: TierListQuery = {}): Promise<TierListVM> {
+export async function getTierListCached(q: TierListQuery = {}): Promise<TierListVM> {
+  // The unqualified URL used to retain the previous set across a rollover.
+  // Use the live patch as soon as its first election commits.
+  let patchId = q.patchId;
+  if (COMPS_MODEL === 'centroid' && patchId == null) {
+    const live = await query<{ id: number }>(
+      `SELECT id FROM patches p WHERE is_current
+        AND EXISTS (SELECT 1 FROM line_stats ls WHERE ls.patch_id = p.id) LIMIT 1`,
+    );
+    patchId = live[0]?.id;
+  }
   return cachedTierList(
     COMPS_MODEL,
-    q.patchId ?? null,
+    patchId ?? null,
     q.region ?? null,
     q.rankBucket ?? null,
     !!q.niche,

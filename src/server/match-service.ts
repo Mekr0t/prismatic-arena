@@ -9,7 +9,7 @@ export async function getMatchDetail(platform: Platform, matchId: string): Promi
   const match = await riot.match.byId(route, matchId, Priority.USER);
   if (!match) return null;
 
-  const catalog = await getCatalog();
+  const catalog = await getCatalog(match.info.tft_set_number);
 
   // Resolve all 8 Riot IDs through the shared accounts-first resolver: one DB
   // read, Riot only for unseen puuids, each hit persisted for next time.
