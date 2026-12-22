@@ -25,6 +25,7 @@ if (!process.env.RIOT_API_KEY && process.env.NODE_ENV === 'production') {
 export enum Priority {
   USER = 10,
   BATCH = 0,
+  BACKGROUND = -1,
 }
 
 const MAX_RETRIES = 3;
@@ -196,12 +197,13 @@ async function request<T>(opts: RequestOpts): Promise<T | null> {
 
     // Back off on rate-limit and server errors, honoring Retry-After.
     if (res.status === 429 || res.status >= 500) {
+      const retryAfter = Number(res.headers.get('Retry-After'));
+      const backoff =
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : Math.min(1000 * 2 ** attempt, 10_000);
+      if (res.status === 429) limiter.deferFor(backoff);
       if (attempt < MAX_RETRIES) {
-        const retryAfter = Number(res.headers.get('Retry-After'));
-        const backoff =
-          Number.isFinite(retryAfter) && retryAfter > 0
-            ? retryAfter * 1000
-            : Math.min(1000 * 2 ** attempt, 10_000);
         await sleep(backoff);
         continue;
       }

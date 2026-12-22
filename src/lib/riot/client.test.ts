@@ -40,6 +40,7 @@ redis.disconnect();
 type Step = () => Response; // may throw, to simulate a transport failure
 const realFetch = globalThis.fetch;
 const realSetTimeout = globalThis.setTimeout;
+const realNow = Date.now;
 
 interface Harness {
   calls: { url: string; token: string | undefined }[];
@@ -77,7 +78,11 @@ function harness(steps: Step[], route?: RegionalRoute): Harness {
   }) as typeof fetch;
   // Collapse backoff to ~0 so a full retry path costs milliseconds, but RECORD
   // the delay the client asked for — that is the part worth asserting.
+  // The host cooldown consults Date.now() when the retry re-enters the queue.
+  let now = realNow();
+  Date.now = () => now;
   globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    now += ms ?? 0;
     if (typeof ms === 'number' && ms > 0) h.delays.push(ms);
     return realSetTimeout(fn, 1);
   }) as unknown as typeof setTimeout;
@@ -85,6 +90,7 @@ function harness(steps: Step[], route?: RegionalRoute): Harness {
 }
 
 function restore(): void {
+  Date.now = realNow;
   globalThis.fetch = realFetch;
   globalThis.setTimeout = realSetTimeout;
   cacheStore = null;
