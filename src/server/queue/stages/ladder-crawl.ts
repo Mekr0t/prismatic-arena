@@ -3,6 +3,7 @@ import type { Platform } from '@/config/regions';
 import { query } from '@/lib/db';
 import { CRAWL } from '@/config/crawl';
 import { advanceCurrentPatch } from '@/server/patch';
+import { getCrawlSettings } from '@/server/crawl-settings';
 import { bucketForTier, tierInScope } from '@/config/rank-buckets';
 import { makeQueue, QUEUE } from '../queues';
 import type { JobContext } from '../job-tracking';
@@ -24,7 +25,7 @@ import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 //   2) DRAIN    — select never-crawled (then stalest) players, oldest-frontier
 //                 first, and enqueue one match-fetch per player.
 // Bounded by maxPuuidsPerRun / maxMatchFetchesPerPass. A player is re-crawled
-// only once its data is older than CRAWL_RECRAWL_HOURS, so coverage stays current
+// only once its data is older than the re-crawl window, so coverage stays current
 // without re-fetching the same history every pass.
 
 export interface LadderCrawlJob {
@@ -79,11 +80,17 @@ async function currentPatchStart(): Promise<number | null> {
 }
 
 export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Promise<void> {
-  const platform = (data.platform ?? CRAWL.platform) as Platform;
+  const settings = await getCrawlSettings();
+  const platform = (data.platform ?? settings.platforms[0]) as Platform;
+  // A job already queued when the region was removed still arrives here.
+  if (!settings.platforms.includes(platform)) {
+    console.log(`[ladder-crawl] ${platform} is no longer in scope — nothing crawled`);
+    return;
+  }
   const route = routeForPlatform(platform);
   const matchFetchQueue = makeQueue(QUEUE.matchFetch);
 
-  const recrawlHours = envInt('CRAWL_RECRAWL_HOURS', 12);
+  const { recrawlHours } = settings;
   // A cached tier is trusted for this long before it's re-resolved. Players do
   // move between tiers, but not on the timescale of a crawl pass, and every
   // re-check costs a Riot call.
@@ -107,7 +114,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     //    The ladder tells us these players' tier for FREE, so it is recorded
     //    here — every account seeded this way skips the per-player league call
     //    the drain would otherwise spend on it.
-    for (const tier of CRAWL.tiers) {
+    for (const tier of settings.tiers) {
       if (!isApexTier(tier)) continue;
       const list = await riot.league.apex(platform, tier, Priority.BATCH);
       const puuids = (list?.entries ?? [])
@@ -128,8 +135,8 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
 
     // Current-patch-only boundary for every ids pull this pass (see above).
     // Discovery and tier stamping still run when consumers are backed up.
-    const capacity = Math.max(0, envInt('CRAWL_MAX_WAITING', 100) - await matchFetchQueue.getWaitingCount());
-    const enqueueLimit = Math.min(capacity, CRAWL.maxPuuidsPerRun);
+    const capacity = Math.max(0, settings.maxWaiting - await matchFetchQueue.getWaitingCount());
+    const enqueueLimit = Math.min(capacity, settings.maxPuuidsPerRun);
     const sinceEpoch = enqueueLimit === 0 ? null : scope.since === undefined
       ? await currentPatchStart() : Math.floor(scope.since / 1000);
     if (sinceEpoch !== null) {
@@ -152,14 +159,14 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     // where the tier came free) sort first; unknown-tier accounts next, so the
     // frontier still gets explored; already-checked out-of-scope players sort
     // last and fall off the LIMIT.
-    const scopeUpper = CRAWL.tiers.map((t) => t.toUpperCase());
+    const scopeUpper = settings.tiers.map((t) => t.toUpperCase());
     // The explore cap exists because a tier lookup on a candidate that turns out
     // to be OUT of scope is a wasted call. Under an open scope none is wasted —
     // the player gets crawled whatever the tier says, and the lookup is what
     // buckets their boards — so the cap must not apply, or a widened scope would
     // silently throttle itself to a handful of new players per pass while the
     // frontier it is meant to be draining sits untouched.
-    const openScope = CRAWL.tiers.some((t) => t.toLowerCase() === 'all');
+    const openScope = settings.tiers.some((t) => t.toLowerCase() === 'all');
     // EVERY ::int HERE IS LOAD-BEARING. node-postgres sends parameters with no
     // type OID, and make_interval's named arguments are overloaded, so inside a
     // CASE Postgres cannot resolve the branches and falls back to text:
@@ -189,7 +196,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
                  last_crawled_at ASC NULLS FIRST
         LIMIT $1`,
       [
-        CRAWL.maxPuuidsPerRun * SEED_OVERSELECT,
+        settings.maxPuuidsPerRun * SEED_OVERSELECT,
         recrawlHours,
         tierTtlHours,
         scopeUpper,
@@ -201,11 +208,11 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     );
 
     let enqueued = 0;
-    let fetchBudget = CRAWL.maxMatchFetchesPerPass;
+    let fetchBudget = settings.maxMatchFetchesPerPass;
     let skippedOutOfScope = 0;
     let tierLookups = 0;
     // Lookups spent this pass on candidates with no known tier. Capped — see
-    // CRAWL.exploreUnknownPerPass. Apex players arrive from the ladder in step 1
+    // exploreUnknownPerPass. Apex players arrive from the ladder in step 1
     // with their tier already attached, so exploring the frontier is a bonus,
     // not the mechanism, and it must not eat the pass.
     let unknownLookups = 0;
@@ -218,7 +225,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
       // RANK GATE. One league.byPuuid call per candidate — against the ~20 match
       // calls that candidate is about to cost, roughly 5 % overhead — resolves
       // the tier that buckets every board of every match we pull for them. A
-      // player outside CRAWL_TIERS is marked crawled and skipped WITHOUT
+      // player outside the configured ranks is marked crawled and skipped WITHOUT
       // spending the match budget, which is what keeps the frontier from
       // snowballing down the ladder while every board claims to be Challenger.
       let tier = seed.tier;
@@ -227,7 +234,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
         // NOT mark the candidate crawled: it was never examined, so it stays at
         // the front of the frontier for the next pass instead of being burned
         // for the re-crawl window.
-        if (!openScope && seed.tier === null && unknownLookups >= CRAWL.exploreUnknownPerPass) {
+        if (!openScope && seed.tier === null && unknownLookups >= settings.exploreUnknownPerPass) {
           continue;
         }
         try {
@@ -268,13 +275,13 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
         );
       }
 
-      if (!tierInScope(tier, CRAWL.tiers)) {
+      if (!tierInScope(tier, settings.tiers)) {
         crawled.push(puuid); // don't re-check until the recrawl window lapses
         skippedOutOfScope += 1;
         continue;
       }
 
-      const count = Math.min(CRAWL.matchIdsPerPuuid, fetchBudget);
+      const count = Math.min(settings.matchIdsPerPuuid, fetchBudget);
       let matchIds: string[];
       try {
         matchIds = await riot.match.idsByPuuid(
@@ -300,7 +307,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
 
       // Mark at enqueue (not at fetch completion): a selected player is "crawled"
       // for this window regardless of whether the fetch later succeeds, so a
-      // failing player can't wedge the drain. It retries after CRAWL_RECRAWL_HOURS.
+      // failing player can't wedge the drain. It retries after the re-crawl window.
       crawled.push(puuid);
       if (matchIds.length === 0) continue;
 
@@ -381,7 +388,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
  * The drain marks a player crawled at ENQUEUE, on purpose, so a player who
  * fails cannot wedge it. The cost of that choice only shows up at the top of
  * the ladder: the apex frontier is ~126 accounts, so one expired-key window
- * burned ALL of them for CRAWL_RECRAWL_HOURS having fetched nothing, and
+ * burned ALL of them for the whole re-crawl window having fetched nothing, and
  * master_plus flatlined for half a day. Measured 2026-09-02: 190 of 200 sampled
  * failed match-fetch jobs were apex batches.
  *
@@ -392,7 +399,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
  * priority over the never-crawled frontier.
  */
 export async function releaseCrawlCandidate(puuid: string): Promise<void> {
-  const recrawlHours = envInt('CRAWL_RECRAWL_HOURS', 12);
+  const { recrawlHours } = await getCrawlSettings();
   const retryMinutes = envInt('CRAWL_FAILED_RETRY_MINUTES', 15);
   await query(
     `UPDATE accounts

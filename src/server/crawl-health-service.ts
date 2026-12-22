@@ -1,10 +1,10 @@
 import { query } from '@/lib/db';
-import { CRAWL } from '@/config/crawl';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { superRegionForRegionCode, regionCodesFor } from '@/config/regions';
 import { inScopeBuckets } from '@/config/rank-buckets';
 import { makeQueue, QUEUE } from '@/server/queue/queues';
 import { workerSet } from './queue/crawl-window';
+import { getCrawlSettings } from './crawl-settings';
 
 // crawl-health-service.ts — read model for the admin crawl-health panel.
 //
@@ -90,11 +90,6 @@ export interface CrawlHealth {
   crawlStaleMinutes: number | null;
 }
 
-const envInt = (key: string, fallback: number): number => {
-  const n = Number(process.env[key]);
-  return Number.isFinite(n) ? n : fallback;
-};
-
 /** Queue depths, and the buckets of the work actually waiting. Opens one
  *  short-lived BullMQ connection per queue and closes it — this page is
  *  admin-only and force-dynamic, so a per-request connection is acceptable
@@ -136,18 +131,18 @@ async function readQueues(): Promise<{ queues: QueueDepth[]; waitingByBucket: { 
 }
 
 export async function getCrawlHealth(): Promise<CrawlHealth> {
-  const recrawlHours = envInt('CRAWL_RECRAWL_HOURS', 12);
-  const scopeUpper = CRAWL.tiers.map((t) => t.toUpperCase());
-  const buckets = inScopeBuckets(CRAWL.tiers);
+  const { tiers, platforms, recrawlHours } = await getCrawlSettings();
+  const scopeUpper = tiers.map((t) => t.toUpperCase());
+  const buckets = inScopeBuckets(tiers);
 
-  // CRAWL_TIERS carries two tokens that are NOT tier names — `all` (no gate) and
+  // The rank scope carries two tokens that are NOT tier names — `all` (no gate) and
   // `unranked` (candidates with no resolved tier). Matching the raw list against
   // `accounts.tier` therefore reports ZERO seeds under an open scope, because no
   // account has a tier called "ALL", and the panel then claims the crawl has
   // nothing to drain while it is visibly draining. The predicate here has to
   // mirror tierInScope, not the literal list.
-  const openScope = CRAWL.tiers.some((t) => t.toLowerCase() === 'all');
-  const unrankedInScope = openScope || CRAWL.tiers.some((t) => t.toLowerCase() === 'unranked');
+  const openScope = tiers.some((t) => t.toLowerCase() === 'all');
+  const unrankedInScope = openScope || tiers.some((t) => t.toLowerCase() === 'unranked');
   // An unresolved tier is a real state, not a missing value: under an open scope
   // those accounts are crawled and their boards bucket as 'unknown'.
   //
@@ -168,7 +163,7 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
 
   const set = workerSet();
   if (set !== undefined) {
-    seedParams.push(set, CRAWL.platforms);
+    seedParams.push(set, platforms);
     seedWhere += ` AND crawl_set = $${seedParams.length - 1} AND crawl_platform = ANY($${seedParams.length}::text[])`;
   }
   const [apexRows, nextRow, flowBuckets, flowPlatforms, coverage, statScopes, rawScopes, queueInfo, crawlRow] =
@@ -285,8 +280,8 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
 
   return {
     scope: {
-      tiers: CRAWL.tiers,
-      platforms: CRAWL.platforms,
+      tiers,
+      platforms,
       recrawlHours,
       buckets: buckets ? [...buckets] : null,
       open: openScope,

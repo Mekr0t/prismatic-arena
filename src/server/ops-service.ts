@@ -1,6 +1,7 @@
 import { query } from '@/lib/db';
 import { redis } from '@/lib/redis';
 import { HEARTBEAT_KEY, staleLimits, workerHealth } from './queue/worker-health';
+import { getCrawlSettings } from './crawl-settings';
 
 // Read-side service for the admin pipeline-health panel. Reads the two ops
 // tables from migration 0007 and shapes them into a plain, serializable VM.
@@ -84,7 +85,8 @@ interface JobSuccessRow {
 }
 
 export async function getOpsOverview(): Promise<OpsOverview> {
-  const [worker, minutes, methods, recentJobs, successes] = await Promise.all([
+  const [schedule, worker, minutes, methods, recentJobs, successes] = await Promise.all([
+    getCrawlSettings(),
     workerHealth(() => redis.get(HEARTBEAT_KEY)),
     // Gapless per-minute series over the window (minutes with no traffic = 0).
     query<UsageMinuteRow>(
@@ -154,7 +156,7 @@ export async function getOpsOverview(): Promise<OpsOverview> {
   };
 
   const nowMs = Date.now();
-  const health: JobTypeHealth[] = Object.entries(staleLimits()).map(([jobType, staleAfterMinutes]) => {
+  const health: JobTypeHealth[] = Object.entries(staleLimits(schedule)).map(([jobType, staleAfterMinutes]) => {
     const last = successes.find(s => s.job_type === jobType)?.last_success;
     return { jobType, staleAfterMinutes, lastSuccess: last?.toISOString() ?? null,
       stale: !last || nowMs - last.getTime() > staleAfterMinutes * 60000 };

@@ -5,7 +5,7 @@ import { HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, type Heartbeat } fro
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
 import { withJobTracking, reconcileStuckJobs } from './job-tracking';
-import { CRAWL } from '@/config/crawl';
+import { getCrawlSettings } from '@/server/crawl-settings';
 import { workerSet } from './crawl-window';
 import { runLadderCrawl, releaseCrawlCandidate, type LadderCrawlJob } from './stages/ladder-crawl';
 import { runMatchFetch, MatchFetchError, type MatchFetchJob } from './stages/match-fetch';
@@ -31,7 +31,7 @@ import { advanceChain, downstreamBusy, closeChain, CHAIN_ENABLED } from './chain
 //
 // Run modes (all keep the process up as consumers):
 //   plain                idle consumer (drains whatever is enqueued)
-//   RUN_CRAWL=1          one ladder-crawl pass        (CRAWL.platform)
+//   RUN_CRAWL=1          one ladder-crawl pass        (every platform in scope)
 //   RUN_CLUSTER=1        one cluster sweep            (optional CLUSTER_SET)
 //   RUN_ROLLUP=1         one rollup pass
 //   RUN_TREND_TIER=1     one trend-tier pass
@@ -238,20 +238,16 @@ reconcileStuckJobs(STUCK_JOB_MINUTES)
   })
   .catch((e) => console.error('[worker] stuck-job reconcile failed:', e));
 
-// Make the match-fetch queue agree with CRAWL_TIERS. Boot is the right moment
-// because it is when an env change takes effect — the rank gate only governs
-// what gets enqueued, so without this a narrowed scope leaves the old wide-scope
+// Make the match-fetch queue agree with the crawl scope. Boot is when an env
+// change takes effect (a change in the panel reconciles itself) — the rank gate
+// only governs what gets enqueued, so without this a narrowed scope leaves the old wide-scope
 // backlog to drain first, ahead of the work you actually asked for. Same
 // contract as the reconcile above: advisory, bounded, fire-and-forget.
 reconcileCrawlScope()
   .then((r) => {
-    if (r.inScopeBuckets === null) {
-      console.log('[worker] crawl scope is "all" — no queue reconciliation needed');
-      return;
-    }
     if (r.droppedWaiting || r.droppedFailed || r.retriedFailed) {
       console.log(
-        `[worker] crawl scope [${r.inScopeBuckets.join(', ')}] — dropped ${r.droppedWaiting} queued ` +
+        `[worker] crawl scope [${r.inScopeBuckets?.join(', ') ?? 'all'}] — dropped ${r.droppedWaiting} queued ` +
           `and ${r.droppedFailed} failed out-of-scope match-fetch job(s), re-offered ${r.retriedFailed} in-scope failure(s)`,
       );
     }
@@ -281,13 +277,16 @@ if (process.env.RUN_CRAWL === '1') {
   const q = makeQueue(QUEUE.ladderCrawl);
   // One pass per configured platform. The jobId carries the platform, or the
   // second add() would collide with the first and silently crawl only one.
-  Promise.all(
-    CRAWL.platforms.map((platform) =>
-      q.add('crawl', { platform } satisfies LadderCrawlJob, bootOptions('boot-crawl-' + platform)),
-    ),
-  )
-    .then(() => q.close())
-    .then(() => console.log(`[worker] enqueued a ladder-crawl pass for ${CRAWL.platforms.join(', ')}`))
+  getCrawlSettings()
+    .then(async ({ platforms }) => {
+      await Promise.all(
+        platforms.map((platform) =>
+          q.add('crawl', { platform } satisfies LadderCrawlJob, bootOptions('boot-crawl-' + platform)),
+        ),
+      );
+      await q.close();
+      console.log(`[worker] enqueued a ladder-crawl pass for ${platforms.join(', ')}`);
+    })
     .catch((e) => console.error('[worker] crawl enqueue failed:', e));
 }
 

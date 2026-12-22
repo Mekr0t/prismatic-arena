@@ -1,8 +1,8 @@
-import { CRAWL } from '@/config/crawl';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { TIER_ORDER } from '@/config/rank-buckets';
 import { isPlatform } from '@/config/regions';
 import { query } from '@/lib/db';
+import { getCrawlSettings } from '@/server/crawl-settings';
 import { Priority, riot, RiotApiError, routeForPlatform } from '@/lib/riot';
 import { workerSet } from '../crawl-window';
 import type { JobContext } from '../job-tracking';
@@ -16,6 +16,7 @@ interface Candidate {
 // This stage only enriches existing boards. It never requests match histories
 // or changes the seed's rank_bucket or last_crawled_at.
 export async function runRankResolve(ctx: JobContext) {
+  const { platforms } = await getCrawlSettings();
   const candidates = await query<Candidate>(
     `SELECT mp.puuid, m.patch_id, lower(m.region) AS platform
        FROM patches p
@@ -29,7 +30,7 @@ export async function runRankResolve(ctx: JobContext) {
       GROUP BY mp.puuid, m.patch_id, lower(m.region)
       ORDER BY count(*) DESC, max(m.game_datetime) DESC, mp.puuid
       LIMIT 25`,
-    [workerSet() ?? null, RANKED_TFT_QUEUE_ID, CRAWL.platforms],
+    [workerSet() ?? null, RANKED_TFT_QUEUE_ID, platforms],
   );
   let boards = 0;
   let resolved = 0;

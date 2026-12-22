@@ -1,5 +1,7 @@
 // Crawl scope + hard caps. Every value is env-overridable so widening coverage
-// is a config change, not a code change. The defaults are deliberately tiny —
+// is a config change, not a code change. Scope and limits are only the DEFAULTS:
+// /admin/settings overrides them (server/crawl-settings.ts), so jobs read them
+// from there. The defaults are deliberately tiny —
 // enough to validate the full ladder→matches path on the dev key without
 // burning the budget. Used by the 2b ladder-crawl / match-fetch workers.
 
@@ -56,6 +58,10 @@ export const CRAWL = {
   // ladder crawl stops adding PUUID batches once this is hit. Actual Riot calls
   // land below it, since the existence-check skips matches already stored.
   maxMatchFetchesPerPass: numEnv('CRAWL_MAX_MATCH_FETCHES', 100),
+  // A crawled account is fetched again only once its data is older than this.
+  recrawlHours: numEnv('CRAWL_RECRAWL_HOURS', 12),
+  // The drain stops adding batches while this many match-fetch jobs wait.
+  maxWaiting: numEnv('CRAWL_MAX_WAITING', 100),
   // Tier lookups spent per pass on candidates whose tier is UNKNOWN.
   //
   // Uncapped, this is where the budget goes. The frontier snowballs from match

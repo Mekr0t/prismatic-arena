@@ -24,13 +24,13 @@
 // as long as a worker process is alive to consume them. To stop them, remove the
 // schedulers with SCHED_CLEAR=1 (re-running RUN_SCHEDULER only updates cadences).
 
+import type { Queue } from 'bullmq';
 import { makeQueue, QUEUE } from './queues';
 import { CHAIN_HEAD } from './chain';
-import { CRAWL } from '@/config/crawl';
+import { workerSet } from './crawl-window';
+import { getCrawlSettings } from '@/server/crawl-settings';
 import type { LadderCrawlJob } from './stages/ladder-crawl';
 import type { ClusterJob } from './stages/cluster';
-
-import { SCHEDULE } from './worker-health';
 
 const MIN_MS = 60_000;
 
@@ -64,10 +64,40 @@ const LEGACY = [
   { queue: QUEUE.trendTier, id: 'sched:trend-tier' },
 ] as const;
 
+/** Ids of per-platform crawl schedulers (and the old single one) that no
+ *  platform in `platforms` owns. With no platforms, every crawl scheduler. */
+export function orphanedCrawlSchedulers(ids: readonly string[], platforms: readonly string[]): string[] {
+  const wanted = new Set(platforms.map((p) => `${SCHED_ID.crawl}:${p}`));
+  return ids.filter((id) => id.startsWith(SCHED_ID.crawl) && !wanted.has(id));
+}
+
+// Asks Redis rather than the config: a platform dropped from the config is
+// exactly the one whose scheduler would otherwise keep firing forever.
+async function removeCrawlSchedulers(queue: Queue, keep: readonly string[]): Promise<void> {
+  const registered = (await queue.getJobSchedulers()).filter(Boolean).map((s) => s.key);
+  for (const id of orphanedCrawlSchedulers(registered, keep)) {
+    await queue.removeJobScheduler(id);
+  }
+}
+
+/** True when any repeatable schedule is registered in Redis. */
+export async function schedulesRegistered(): Promise<boolean> {
+  const queues = [QUEUE.ladderCrawl, QUEUE.rankResolve, CHAIN_HEAD].map((n) => makeQueue(n));
+  try {
+    const counts = await Promise.all(queues.map((q) => q.getJobSchedulersCount()));
+    return counts.some((n) => n > 0);
+  } finally {
+    await Promise.all(queues.map((q) => q.close()));
+  }
+}
+
 /** Register (or update) the crawl + pipeline-head schedules, drop any legacy
  *  per-stage ones, then release the producer connections — the long-running
- *  workers carry the schedule forward. */
-export async function registerSchedules(): Promise<void> {
+ *  workers carry the schedule forward. `keepClusterData` preserves the payload
+ *  of an already registered pipeline head instead of rebuilding it from this
+ *  process's environment. */
+export async function registerSchedules(options: { keepClusterData?: boolean } = {}): Promise<void> {
+  const { platforms, crawlMin, rankMin, pipelineMin } = await getCrawlSettings();
   const crawlQ = makeQueue(QUEUE.ladderCrawl);
   const rankQ = makeQueue(QUEUE.rankResolve);
   const headQ = makeQueue(CHAIN_HEAD);
@@ -78,30 +108,26 @@ export async function registerSchedules(): Promise<void> {
     // separate schedulers let each platform's own TFT-LEAGUE-V1 limiter work in
     // parallel, which is the half of the crawl that actually scales per platform
     // (match fetches share their regional route's budget either way).
-    for (const platform of CRAWL.platforms) {
+    for (const platform of platforms) {
       await crawlQ.upsertJobScheduler(
         `${SCHED_ID.crawl}:${platform}`,
-        { every: SCHEDULE.crawlMin * MIN_MS },
+        { every: crawlMin * MIN_MS },
         { name: 'crawl', data: { platform } satisfies LadderCrawlJob, opts: RETAIN },
       );
     }
-    await rankQ.upsertJobScheduler(SCHED_ID.rank, { every: SCHEDULE.rankMin * MIN_MS },
+    await rankQ.upsertJobScheduler(SCHED_ID.rank, { every: rankMin * MIN_MS },
       { name: QUEUE.rankResolve, data: {}, opts: RETAIN });
+    const kept = options.keepClusterData
+      ? (await headQ.getJobScheduler(SCHED_ID.pipeline))?.template?.data as ClusterJob | undefined
+      : undefined;
     await headQ.upsertJobScheduler(
       SCHED_ID.pipeline,
-      { every: SCHEDULE.pipelineMin * MIN_MS },
-      { name: 'cluster', data: { setNumber: workerSet() } satisfies ClusterJob, opts: RETAIN },
+      { every: pipelineMin * MIN_MS },
+      { name: 'cluster', data: kept ?? ({ setNumber: workerSet() } satisfies ClusterJob), opts: RETAIN },
     );
 
-    // The crawl scheduler used to be a single un-suffixed id. Left in Redis it
-    // would keep enqueuing the old one-platform job forever alongside the new
-    // per-platform ones — the same orphan-repeatable trap the LEGACY list below
-    // exists for.
-    try {
-      await crawlQ.removeJobScheduler(SCHED_ID.crawl);
-    } catch {
-      // Never registered on this install — nothing to remove.
-    }
+    // Also takes out the single un-suffixed id the crawl scheduler used to have.
+    await removeCrawlSchedulers(crawlQ, platforms);
 
     // Remove any schedulers left over from the pre-chain layout.
     for (const { q, id } of legacyQs) {
@@ -113,8 +139,8 @@ export async function registerSchedules(): Promise<void> {
     }
 
     console.log(
-      `[scheduler] registered — crawl ${SCHEDULE.crawlMin}m on ${CRAWL.platforms.join(', ')} · ` +
-        `pipeline ${SCHEDULE.pipelineMin}m (cluster → rollup → merge → trend-tier → elect)`,
+      `[scheduler] registered — crawl ${crawlMin}m on ${platforms.join(', ')} · ` +
+        `pipeline ${pipelineMin}m (cluster → rollup → merge → trend-tier → elect)`,
     );
   } finally {
     await Promise.all([crawlQ.close(), rankQ.close(), headQ.close(), ...legacyQs.map(({ q }) => q.close())]);
@@ -125,15 +151,12 @@ export async function registerSchedules(): Promise<void> {
 export async function clearSchedules(): Promise<void> {
   const crawlQueue = makeQueue(QUEUE.ladderCrawl);
   const entries = [
-    // Both shapes: the per-platform ids in use now, and the single id they
-    // replaced, so clearing an upgraded install really does leave it idle.
-    { q: crawlQueue, id: SCHED_ID.crawl },
-    ...CRAWL.platforms.map((platform) => ({ q: crawlQueue, id: `${SCHED_ID.crawl}:${platform}` })),
     { q: makeQueue(CHAIN_HEAD), id: SCHED_ID.pipeline },
     { q: makeQueue(QUEUE.rankResolve), id: SCHED_ID.rank },
     ...LEGACY.map((l) => ({ q: makeQueue(l.queue), id: l.id })),
   ];
   try {
+    await removeCrawlSchedulers(crawlQueue, []);
     for (const { q, id } of entries) {
       try {
         await q.removeJobScheduler(id);
@@ -143,8 +166,6 @@ export async function clearSchedules(): Promise<void> {
     }
     console.log('[scheduler] cleared all schedules (including legacy per-stage ones)');
   } finally {
-    // Several entries share the crawl queue instance; close each ONCE.
-    await Promise.all([...new Set(entries.map(({ q }) => q))].map((q) => q.close()));
+    await Promise.all([crawlQueue.close(), ...entries.map(({ q }) => q.close())]);
   }
 }
-import { workerSet } from './crawl-window';
