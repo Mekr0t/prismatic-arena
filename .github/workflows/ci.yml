@@ -83,3 +83,14 @@ jobs:
         run: npm run db:migrate
       - name: persistMatch behavioural check
         run: npx tsx scripts/_persist-check.ts
+      # Admin control plane. Each guard accepts CI=true (GitHub sets it), so these
+      # run on the default 5432/6379 services; _worker-control-check.ts is left
+      # out on purpose (it spawns a real supervisor and worker).
+      - name: admin crawl settings check
+        run: npx tsx scripts/_settings-check.ts
+      - name: admin patch boundary check
+        run: npx tsx scripts/_patch-admin-check.ts
+      - name: admin jobs check
+        run: npx tsx scripts/_jobs-check.ts
+      - name: admin overview check
+        run: npx tsx scripts/_overview-check.ts
