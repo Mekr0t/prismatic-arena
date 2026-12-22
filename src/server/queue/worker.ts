@@ -1,11 +1,15 @@
 import './env'; // MUST be first — loads .env AND validates it (see that file)
 import { Worker } from 'bullmq';
+import { redis } from '@/lib/redis';
+import { HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, type Heartbeat } from './worker-health';
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
 import { withJobTracking, reconcileStuckJobs } from './job-tracking';
 import { CRAWL } from '@/config/crawl';
+import { workerSet } from './crawl-window';
 import { runLadderCrawl, releaseCrawlCandidate, type LadderCrawlJob } from './stages/ladder-crawl';
 import { runMatchFetch, MatchFetchError, type MatchFetchJob } from './stages/match-fetch';
+import { runRankResolve } from './stages/rank-resolve';
 import { reconcileCrawlScope } from './scope-reconcile';
 import { runCluster, type ClusterJob } from './stages/cluster';
 import { runRollup, type RollupJob } from './stages/rollup';
@@ -65,7 +69,15 @@ const matchWorker = new Worker<MatchFetchJob>(
   { connection: bullConnection, concurrency: 3, lockDuration: LONG_LOCK },
 );
 
-const clusterWorker = new Worker<ClusterJob>(
+const rankWorker = new Worker(
+  QUEUE.rankResolve,
+  () => withJobTracking(QUEUE.rankResolve, null, runRankResolve),
+  { connection: bullConnection, concurrency: 1, lockDuration: LONG_LOCK },
+);
+rankWorker.on('failed', (job, err) => console.error('[rank-resolve] failed', job?.id, err.message));
+rankWorker.on('error', err => console.error('[rank-resolve] error', err));
+
+const clusterWorker = new Worker<ClusterJob, boolean>(
   QUEUE.cluster,
   async (job) => {
     // SKIP RATHER THAN OVERLAP. The scheduler kicks the head on a cadence and
@@ -76,10 +88,12 @@ const clusterWorker = new Worker<ClusterJob>(
     // so a skipped tick loses nothing: the next one starts from settled state.
     if (CHAIN_ENABLED && (await downstreamBusy())) {
       console.log('[cluster] previous pipeline pass still in flight — skipping this tick');
-      return;
+      return false;
     }
     // Cross-region full sweep over stored boards — region is null (not per-shard).
-    return withJobTracking('cluster', null, (ctx) => runCluster(job.data, ctx));
+    const setNumber = job.data.setNumber ?? workerSet();
+    await withJobTracking('cluster', null, (ctx) => runCluster({ ...job.data, setNumber }, ctx));
+    return true;
   },
   // Concurrency 1: a single full re-cluster pass; two at once would just contend.
   { connection: bullConnection, concurrency: 1, lockDuration: LONG_LOCK },
@@ -136,9 +150,11 @@ matchWorker.on('failed', (job, err) => {
 });
 matchWorker.on('error', (err) => console.error('[match-fetch] error:', err));
 
-clusterWorker.on('completed', (job) => {
+clusterWorker.on('completed', (job, ran) => {
+  // BullMQ also emits completed for a successful no-op.
+  if (!ran) return;
   console.log(`[cluster] completed: ${job.id}`);
-  void advanceChain(QUEUE.cluster, job.data?.setNumber);
+  void advanceChain(QUEUE.cluster, job.data?.setNumber ?? workerSet());
 });
 clusterWorker.on('failed', (job, err) =>
   console.log(`[cluster] failed: ${job?.id} — ${err.message}`),
@@ -260,16 +276,14 @@ if (process.env.RUN_SCHEDULER === '1') {
 
 // Kick a single crawl pass on boot, behind a flag, so the worker can also just
 // run idle as a consumer. Run one pass with: RUN_CRAWL=1 npm run worker
+const bootOptions = (jobId: string) => ({ jobId, removeOnComplete: true, removeOnFail: true });
 if (process.env.RUN_CRAWL === '1') {
   const q = makeQueue(QUEUE.ladderCrawl);
   // One pass per configured platform. The jobId carries the platform, or the
   // second add() would collide with the first and silently crawl only one.
   Promise.all(
     CRAWL.platforms.map((platform) =>
-      q.add('crawl', { platform } satisfies LadderCrawlJob, {
-        jobId: `boot-crawl:${platform}`,
-        removeOnComplete: true,
-      }),
+      q.add('crawl', { platform } satisfies LadderCrawlJob, bootOptions('boot-crawl-' + platform)),
     ),
   )
     .then(() => q.close())
@@ -291,11 +305,8 @@ if (process.env.RUN_CRAWL === '1') {
 // one-off pass on a worker with no schedules registered.
 if (process.env.RUN_CLUSTER === '1') {
   const q = makeQueue(QUEUE.cluster);
-  const setNumber = process.env.CLUSTER_SET ? Number(process.env.CLUSTER_SET) : undefined;
-  q.add('cluster', { setNumber } satisfies ClusterJob, {
-    jobId: 'boot-cluster',
-    removeOnComplete: true,
-  })
+  const setNumber = process.env.CLUSTER_SET ? Number(process.env.CLUSTER_SET) : workerSet();
+  q.add('cluster', { setNumber } satisfies ClusterJob, bootOptions('boot-cluster'))
     .then(() => q.close())
     .then(() =>
       console.log(
@@ -309,7 +320,7 @@ if (process.env.RUN_CLUSTER === '1') {
 // Run with: RUN_ROLLUP=1 npm run worker
 if (process.env.RUN_ROLLUP === '1' && allowDownstreamBoot) {
   const q = makeQueue(QUEUE.rollup);
-  q.add('rollup', {} satisfies RollupJob, { jobId: 'boot-rollup', removeOnComplete: true })
+  q.add('rollup', {} satisfies RollupJob, bootOptions('boot-rollup'))
     .then(() => q.close())
     .then(() => console.log('[worker] enqueued a rollup pass'))
     .catch((e) => console.error('[worker] rollup enqueue failed:', e));
@@ -319,7 +330,7 @@ if (process.env.RUN_ROLLUP === '1' && allowDownstreamBoot) {
 // Run with: RUN_TREND_TIER=1 npm run worker
 if (process.env.RUN_TREND_TIER === '1' && allowDownstreamBoot) {
   const q = makeQueue(QUEUE.trendTier);
-  q.add('trend-tier', {} satisfies TrendTierJob, { jobId: 'boot-trend-tier', removeOnComplete: true })
+  q.add('trend-tier', {} satisfies TrendTierJob, bootOptions('boot-trend-tier'))
     .then(() => q.close())
     .then(() => console.log('[worker] enqueued a trend-tier pass'))
     .catch((e) => console.error('[worker] trend-tier enqueue failed:', e));
@@ -331,7 +342,7 @@ if (process.env.RUN_TREND_TIER === '1' && allowDownstreamBoot) {
 if (process.env.RUN_ELECT === '1' && allowDownstreamBoot) {
   const q = makeQueue(QUEUE.elect);
   const setNumber = process.env.ELECT_SET ? Number(process.env.ELECT_SET) : undefined;
-  q.add('elect', { setNumber } satisfies ElectJob, { jobId: 'boot-elect', removeOnComplete: true })
+  q.add('elect', { setNumber } satisfies ElectJob, bootOptions('boot-elect'))
     .then(() => q.close())
     .then(() => console.log('[worker] enqueued an elect pass'))
     .catch((e) => console.error('[worker] elect enqueue failed:', e));
@@ -342,7 +353,7 @@ if (process.env.RUN_ELECT === '1' && allowDownstreamBoot) {
 if (process.env.RUN_MERGE === '1' && allowDownstreamBoot) {
   const q = makeQueue(QUEUE.merge);
   const setNumber = process.env.MERGE_SET ? Number(process.env.MERGE_SET) : undefined;
-  q.add('merge', { setNumber } satisfies MergeJob, { jobId: 'boot-merge', removeOnComplete: true })
+  q.add('merge', { setNumber } satisfies MergeJob, bootOptions('boot-merge'))
     .then(() => q.close())
     .then(() =>
       console.log(
@@ -352,24 +363,47 @@ if (process.env.RUN_MERGE === '1' && allowDownstreamBoot) {
     .catch((e) => console.error('[worker] merge enqueue failed:', e));
 }
 
+const consumers = [ladderWorker, matchWorker, rankWorker, clusterWorker, rollupWorker, mergeWorker, trendTierWorker, electWorker];
+let stopping = false;
+let heartbeat: ReturnType<typeof setInterval> | undefined;
+let lastBeat = '';
+function pulse() {
+  if (stopping || redis.status !== 'ready' || !consumers.every(w => w.isRunning())) return;
+  lastBeat = JSON.stringify({
+    pid: process.pid, at: Date.now(),
+    restarts: process.env.WORKER_RESTARTS === undefined ? null : Number(process.env.WORKER_RESTARTS),
+  } satisfies Heartbeat);
+  void redis.set(HEARTBEAT_KEY, lastBeat, 'EX', OFFLINE_SECONDS)
+    .catch(err => console.error('[worker] heartbeat failed', err.message));
+}
+void Promise.all(consumers.map(w => w.waitUntilReady())).then(() => {
+  if (stopping) return;
+  pulse();
+  heartbeat = setInterval(pulse, HEARTBEAT_SECONDS * 1000);
+}).catch(err => {
+  console.error('[worker] startup failed', err);
+  process.exit(1);
+});
+
 async function shutdown(): Promise<void> {
-  await Promise.all([
-    ladderWorker.close(),
-    matchWorker.close(),
-    clusterWorker.close(),
-    rollupWorker.close(),
-    mergeWorker.close(),
-    trendTierWorker.close(),
-    electWorker.close(),
-  ]);
+  if (stopping) return;
+  stopping = true;
+  clearInterval(heartbeat);
+  if (lastBeat && redis.status === 'ready') {
+    await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0",
+      1, HEARTBEAT_KEY, lastBeat).catch(() => undefined);
+  }
+  await Promise.all(consumers.map(w => w.close()));
   await closeChain();
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+process.on('message', msg => { if (msg === 'shutdown') void shutdown(); });
+process.on('disconnect', shutdown);
 
 console.log(
-  '[worker] up — ladder-crawl + match-fetch + cluster + rollup + merge + trend-tier + elect workers running' +
+  '[worker] up — ladder-crawl + match-fetch + rank-resolve + cluster + rollup + merge + trend-tier + elect workers running' +
     (CHAIN_ENABLED
       ? ' · chain: cluster → rollup → merge → trend-tier → elect'
       : ' · chain DISABLED (PIPELINE_CHAIN=false)'),

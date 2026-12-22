@@ -125,11 +125,9 @@ export async function downstreamBusy(): Promise<boolean> {
   // cluster-on-cluster impossible. What has to be excluded is a head starting
   // while a LATER stage of the previous pass is still working.
   const stages: QueueName[] = [QUEUE.rollup, QUEUE.merge, QUEUE.trendTier, QUEUE.elect];
-  for (const name of stages) {
-    const counts = await queueFor(name).getJobCounts('active', 'waiting', 'delayed');
-    if ((counts.active ?? 0) + (counts.waiting ?? 0) + (counts.delayed ?? 0) > 0) return true;
-  }
-  return false;
+  const counts = await Promise.all(stages.map(name =>
+    queueFor(name).getJobCounts('active', 'waiting', 'delayed')));
+  return counts.some(c => (c.active ?? 0) + (c.waiting ?? 0) + (c.delayed ?? 0) > 0);
 }
 
 /** Close the producer connections (worker shutdown). */

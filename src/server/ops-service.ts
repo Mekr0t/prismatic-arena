@@ -1,4 +1,6 @@
 import { query } from '@/lib/db';
+import { redis } from '@/lib/redis';
+import { HEARTBEAT_KEY, staleLimits, workerHealth } from './queue/worker-health';
 
 // Read-side service for the admin pipeline-health panel. Reads the two ops
 // tables from migration 0007 and shapes them into a plain, serializable VM.
@@ -6,7 +8,6 @@ import { query } from '@/lib/db';
 // M4 workers (empty until then — the panel renders that state cleanly).
 
 const WINDOW_MINUTES = 60;
-const STALE_AFTER_MINUTES = 60;
 
 export interface UsageMinute {
   minute: string; // ISO timestamp of the minute bucket
@@ -43,13 +44,14 @@ export interface JobTypeHealth {
   jobType: string;
   lastSuccess: string | null;
   stale: boolean;
+  staleAfterMinutes: number;
 }
 export interface JobsOverview {
   recent: JobRow[];
   health: JobTypeHealth[];
-  staleAfterMinutes: number;
 }
 export interface OpsOverview {
+  worker: Awaited<ReturnType<typeof workerHealth>>;
   usage: UsageOverview;
   jobs: JobsOverview;
 }
@@ -82,7 +84,8 @@ interface JobSuccessRow {
 }
 
 export async function getOpsOverview(): Promise<OpsOverview> {
-  const [minutes, methods, recentJobs, successes] = await Promise.all([
+  const [worker, minutes, methods, recentJobs, successes] = await Promise.all([
+    workerHealth(() => redis.get(HEARTBEAT_KEY)),
     // Gapless per-minute series over the window (minutes with no traffic = 0).
     query<UsageMinuteRow>(
       `SELECT gs AS minute,
@@ -151,14 +154,11 @@ export async function getOpsOverview(): Promise<OpsOverview> {
   };
 
   const nowMs = Date.now();
-  const staleMs = STALE_AFTER_MINUTES * 60 * 1000;
-  const health: JobTypeHealth[] = successes
-    .map((s) => ({
-      jobType: s.job_type,
-      lastSuccess: s.last_success ? s.last_success.toISOString() : null,
-      stale: s.last_success ? nowMs - s.last_success.getTime() > staleMs : true,
-    }))
-    .sort((a, b) => a.jobType.localeCompare(b.jobType));
+  const health: JobTypeHealth[] = Object.entries(staleLimits()).map(([jobType, staleAfterMinutes]) => {
+    const last = successes.find(s => s.job_type === jobType)?.last_success;
+    return { jobType, staleAfterMinutes, lastSuccess: last?.toISOString() ?? null,
+      stale: !last || nowMs - last.getTime() > staleAfterMinutes * 60000 };
+  });
 
   const recent: JobRow[] = recentJobs.map((j) => ({
     id: j.id,
@@ -172,7 +172,7 @@ export async function getOpsOverview(): Promise<OpsOverview> {
     createdAt: j.created_at.toISOString(),
   }));
 
-  const jobs: JobsOverview = { recent, health, staleAfterMinutes: STALE_AFTER_MINUTES };
+  const jobs: JobsOverview = { recent, health };
 
-  return { usage, jobs };
+  return { usage, jobs, worker };
 }

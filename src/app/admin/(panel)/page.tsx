@@ -1,4 +1,5 @@
 import { getOpsOverview } from '@/server/ops-service';
+import { HEARTBEAT_SECONDS, OFFLINE_SECONDS } from '@/server/queue/worker-health';
 import { AutoRefresh } from '@/components/admin/AutoRefresh';
 
 export const dynamic = 'force-dynamic';
@@ -25,7 +26,7 @@ const STATUS_BADGE: Record<string, string> = {
 };
 
 export default async function AdminDashboardPage() {
-  const { usage, jobs } = await getOpsOverview();
+  const { usage, jobs, worker } = await getOpsOverview();
 
   // SVG bar-chart geometry (server-rendered; fills come from CSS classes).
   const W = 600;
@@ -51,7 +52,21 @@ export default async function AdminDashboardPage() {
     <section className="ops">
       <div className="ops-head">
         <h1>Pipeline health</h1>
-        <AutoRefresh seconds={15} />
+        <AutoRefresh seconds={HEARTBEAT_SECONDS} />
+      </div>
+
+      <div className="ops-health-row ops-worker" role="status">
+        <strong>Worker</strong>
+        <span className={worker.status === 'Online' ? STATUS_BADGE.success :
+          worker.status === 'Offline' ? STATUS_BADGE.failed : 'badge badge-stale'}>{worker.status}</span>
+        {worker.status === 'Online' ? <>
+          <span className="dim">Heartbeat {rel(new Date(worker.beat.at).toISOString())}</span>
+          <span className="mono">PID {worker.beat.pid}</span>
+          <span className="dim">{worker.beat.restarts === null ? 'Unsupervised' :
+            'Restarts this session · ' + worker.beat.restarts}</span>
+        </> : <span className="dim">{worker.status === 'Offline'
+          ? 'No heartbeat in the last ' + OFFLINE_SECONDS + ' seconds'
+          : 'Cannot verify heartbeat in Redis'}</span>}
       </div>
 
       <div className="ops-grid">
@@ -156,7 +171,7 @@ export default async function AdminDashboardPage() {
                 {jobs.health.map((h) => (
                   <div key={h.jobType} className="ops-health-row">
                     <span className="mono">{h.jobType}</span>
-                    <span className="dim">last success {rel(h.lastSuccess)}</span>
+                    <span className="dim">last success {rel(h.lastSuccess)} · limit {h.staleAfterMinutes} min</span>
                     {h.stale ? (
                       <span className="badge badge-stale">stale</span>
                     ) : (
@@ -196,9 +211,6 @@ export default async function AdminDashboardPage() {
                 ))}
               </tbody>
             </table>
-            <p className="ops-foot">
-              Stale threshold: {jobs.staleAfterMinutes} min without a successful run.
-            </p>
           </>
         )}
       </div>

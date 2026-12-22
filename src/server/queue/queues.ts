@@ -8,6 +8,7 @@ import { bullConnection } from './connection';
 export const QUEUE = {
   ladderCrawl: 'ladder-crawl',
   matchFetch: 'match-fetch',
+  rankResolve: 'rank-resolve',
   cluster: 'cluster',
   rollup: 'rollup',
   merge: 'merge',

@@ -4,6 +4,7 @@ import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { superRegionForRegionCode, regionCodesFor } from '@/config/regions';
 import { inScopeBuckets } from '@/config/rank-buckets';
 import { makeQueue, QUEUE } from '@/server/queue/queues';
+import { workerSet } from './queue/crawl-window';
 
 // crawl-health-service.ts — read model for the admin crawl-health panel.
 //
@@ -80,7 +81,7 @@ export interface CrawlHealth {
   byBucket: BucketFlow[];
   byPlatform: PlatformFlow[];
   boardsPerHour: number;
-  tierCoverage: { boards: number; withTier: number };
+  tierCoverage: { boards: number; withTier: number; missingPlayers: number };
   scopeChecks: ScopeCheck[];
   /** Last successful ladder-crawl pass, ISO — the direct measure of whether the
    *  producer is producing. */
@@ -165,6 +166,11 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
     })`;
   }
 
+  const set = workerSet();
+  if (set !== undefined) {
+    seedParams.push(set, CRAWL.platforms);
+    seedWhere += ` AND crawl_set = $${seedParams.length - 1} AND crawl_platform = ANY($${seedParams.length}::text[])`;
+  }
   const [apexRows, nextRow, flowBuckets, flowPlatforms, coverage, statScopes, rawScopes, queueInfo, crawlRow] =
     await Promise.all([
       // SUPPLY. Only the tiers the crawl is configured for — an apex-only scope
@@ -208,11 +214,14 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
           GROUP BY 1 ORDER BY 2 DESC`,
         [FLOW_MINUTES],
       ),
-      query<{ boards: number; with_tier: number }>(
-        `SELECT COUNT(*)::int AS boards, COUNT(mp.tier)::int AS with_tier
+      query<{ boards: number; with_tier: number; missing_players: number }>(
+        `SELECT COUNT(*)::int AS boards, COUNT(mp.tier)::int AS with_tier,
+                (COUNT(DISTINCT mp.puuid) FILTER (WHERE mp.tier IS NULL))::int AS missing_players
            FROM match_participants mp
            JOIN matches m ON m.match_id = mp.match_id
-          WHERE m.set_number = (SELECT MAX(set_number) FROM matches)`,
+           JOIN patches p ON p.id = m.patch_id AND p.is_current
+          WHERE m.queue_id = $1 AND m.player_count = 8`,
+        [RANKED_TFT_QUEUE_ID],
       ),
       // CONSISTENCY, side A: what the derived tables claim.
       query<{ patch_id: number; region: string; rank_bucket: string; boards: number }>(
@@ -296,7 +305,8 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
       boards: r.boards,
     })),
     boardsPerHour: Math.round((byBucketBoards / FLOW_MINUTES) * 60),
-    tierCoverage: { boards: coverage[0]?.boards ?? 0, withTier: coverage[0]?.with_tier ?? 0 },
+    tierCoverage: { boards: coverage[0]?.boards ?? 0, withTier: coverage[0]?.with_tier ?? 0,
+      missingPlayers: coverage[0]?.missing_players ?? 0 },
     scopeChecks,
     lastCrawlSuccess: crawlRow[0]?.last ?? null,
     crawlStaleMinutes: crawlRow[0]?.last
