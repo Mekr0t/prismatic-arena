@@ -28,8 +28,8 @@ interface Loaded {
   loadedAt: number;
 }
 
-let cache: Loaded | null = null;
-let loading: Promise<Loaded> | null = null;
+const cache = new Map<number, Loaded>();
+const loading = new Map<number, Promise<Loaded>>();
 
 /** Current set number: the is_current patch's set, else the newest set with
  *  loaded units. Shared by library-data and planner-data. */
@@ -53,8 +53,7 @@ export async function currentSet(): Promise<number> {
   return max[0]?.max ?? 0;
 }
 
-async function load(): Promise<Loaded> {
-  const setNumber = await currentSet();
+async function load(setNumber: number): Promise<Loaded> {
   const [unitRows, traitRows, itemRows] = await Promise.all([
     query<{ character_id: string; name: string; cost: number | null; icon_path: string | null }>(
       `SELECT character_id, name, cost, icon_path FROM units WHERE set_number = $1`,
@@ -117,22 +116,25 @@ function toCatalog(c: Loaded): Catalog {
 }
 
 /** Cached catalog with stale-while-revalidate; only the first call (cold cache) awaits a DB load. */
-export async function getCatalog(): Promise<Catalog> {
-  const fresh = cache && Date.now() - cache.loadedAt < TTL_MS;
-  if (!fresh && !loading) {
-    loading = load()
+export async function getCatalog(set?: number): Promise<Catalog> {
+  const key = set ?? await currentSet();
+  const existing = cache.get(key);
+  const fresh = existing && Date.now() - existing.loadedAt < TTL_MS;
+  if (!fresh && !loading.has(key)) {
+    const pending = load(key)
       .then((c) => {
-        cache = c;
+        cache.set(key, c);
         return c;
       })
       .finally(() => {
-        loading = null;
+        loading.delete(key);
       });
     // Background revalidation (warm cache) has no awaiter — attach a no-op
     // handler so a transient DB failure can't become a fatal unhandled
     // rejection. Cold-start callers still await `loading` and see the error.
-    loading.catch(() => {});
+    loading.set(key, pending);
+    pending.catch(() => {});
   }
-  const loaded = cache ?? (await loading!);
+  const loaded = existing ?? (await loading.get(key)!);
   return toCatalog(loaded);
 }

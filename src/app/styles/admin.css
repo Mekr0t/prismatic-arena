@@ -208,7 +208,8 @@
 .ops-table .warn { color: #e8856f; }
 
 .ops-health { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
-.ops-health-row { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.ops-health-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 13px; }
+.ops-worker { margin-bottom: 18px; }
 .ops-health-row .mono { font-family: var(--font-mono, ui-monospace, monospace); }
 .ops-health-row .dim { color: var(--text-dim); }
 

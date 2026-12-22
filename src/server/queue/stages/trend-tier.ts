@@ -13,7 +13,7 @@ import type { JobContext } from '../job-tracking';
 import { computeMetrics, scoreToTier, type SufficientStats } from '../comp-stats-math';
 
 export interface TrendTierJob {
-  /** Reserved for future scoping; the current run is a full regenerate. */
+  /** Rebuild only this set's snapshots and auto tiers when provided. */
   setNumber?: number;
 }
 
@@ -50,7 +50,9 @@ interface StatRow {
   win_count: number;
 }
 
-export async function runTrendTier(_job: TrendTierJob, ctx: JobContext): Promise<void> {
+export async function runTrendTier(job: TrendTierJob, ctx: JobContext): Promise<void> {
+  const set = job.setNumber ?? null;
+  const scope = '($1::int IS NULL OR patch_id IN (SELECT id FROM patches WHERE set_number = $1))';
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -89,7 +91,7 @@ export async function runTrendTier(_job: TrendTierJob, ctx: JobContext): Promise
       // hold per-comp rows written by the previous build, and leaving them beside
       // a new aggregate row would make the reader's SUM double-count that date.
       // It also makes the snapshot idempotent per day without an upsert.
-      await client.query(`DELETE FROM comp_stat_trends WHERE snapshot_date = CURRENT_DATE`);
+      await client.query(`DELETE FROM comp_stat_trends WHERE snapshot_date = CURRENT_DATE AND ${scope}`, [set]);
 
       const snap = await client.query(
         `INSERT INTO comp_stat_trends
@@ -104,21 +106,22 @@ export async function runTrendTier(_job: TrendTierJob, ctx: JobContext): Promise
                   ON bt.patch_id = cs.patch_id
                  AND bt.region = cs.region
                  AND bt.rank_bucket = cs.rank_bucket
+          WHERE ($2::int IS NULL OR cs.patch_id IN (SELECT id FROM patches WHERE set_number = $2))
           GROUP BY ${GKEY_SQL}, cs.patch_id, cs.region, cs.rank_bucket
          HAVING sum(cs.n) >= $1`,
-        [TREND_MIN_SAMPLE],
+        [TREND_MIN_SAMPLE, set],
       );
 
       // B ─ Regenerate auto tiers. Drop only auto rows; manual overrides
       //     (is_manual = true) survive and win on the ON CONFLICT below.
-      await client.query(`DELETE FROM tier_list_entries WHERE is_manual = false`);
+      await client.query(`DELETE FROM tier_list_entries WHERE is_manual = false AND ${scope}`, [set]);
 
       const statRes = await client.query<StatRow>(
         `SELECT comp_id, patch_id, region, rank_bucket,
                 n, placement_sum, placement_sumsq, top4_count, win_count
          FROM comp_stats
-        WHERE n >= $1`,
-        [TIER_MIN_SAMPLE],
+        WHERE n >= $2 AND ${scope}`,
+        [set, TIER_MIN_SAMPLE],
       );
 
       // Score every qualifying comp, then rank within each (patch, region, bucket).

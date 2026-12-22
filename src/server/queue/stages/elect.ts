@@ -3,9 +3,9 @@ import type { PoolClient } from 'pg';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { PLATFORMS, superRegionForPlatform } from '@/config/regions';
 import { tiersAtOrAbove } from '@/config/rank-buckets';
-import { traitContribution } from '@/server/set-config';
+import { playableCost, traitContribution } from '@/server/set-config';
 import { MIN_BOARD_UNITS, isEmblemItem } from '../comp-signature';
-import { completedBuild, displayBuild } from '@/server/item-filters';
+import { completedBuild, completedItems, displayBuild } from '@/server/item-filters';
 import {
   BOARD_ITEM_RATE,
   BOARD_MIN_RATE,
@@ -170,7 +170,7 @@ async function loadStatics(client: PoolClient, setNumber: number): Promise<{
   // Only the exceptions, so an ordinary unit costs nothing to look up.
   const unitTraitCounts = new Map<string, Map<string, number>>();
   for (const r of u.rows) {
-    costs.set(r.character_id, r.cost ?? 0);
+    if (playableCost(setNumber, r.cost ?? 0)) costs.set(r.character_id, r.cost!);
     unitTraits.set(r.character_id, r.trait_ids ?? []);
     unitNames.set(r.character_id, r.name);
     unitCosts.set(r.character_id, r.cost ?? 0);
@@ -259,7 +259,7 @@ async function scanBoards(
       { units: Set<string>; itemised: Set<string>; detail?: Map<string, { star: number; items: string[] }> }
     >();
     for (const row of units.rows) {
-      if ((costs.get(row.character_id) ?? 0) < 1 || (costs.get(row.character_id) ?? 0) > 5) continue;
+      if (!costs.has(row.character_id)) continue;
       let e = byPart.get(row.participant_id);
       if (!e) {
         e = { units: new Set(), itemised: new Set(), detail: withDetail ? new Map() : undefined };
@@ -267,7 +267,7 @@ async function scanBoards(
       }
       e.units.add(row.character_id);
       const raw = row.item_ids ?? [];
-      if (raw.filter((it) => !isEmblemItem(it)).length >= 2) e.itemised.add(row.character_id);
+      if (completedItems(raw).filter((it) => !isEmblemItem(it)).length >= 2) e.itemised.add(row.character_id);
       if (e.detail) {
         // A duplicate copy is still one unit; keep the best-equipped, then the
         // higher star, which is the copy a player would call "theirs".

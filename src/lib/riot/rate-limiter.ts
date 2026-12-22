@@ -27,6 +27,7 @@ export class SlidingWindowQueue {
   private hits: number[] = []; // ascending request timestamps (ms)
   private waiters: { priority: number; seq: number; resolve: () => void }[] = [];
   private draining = false;
+  private blockedUntil = 0;
   private seq = 0;
   private readonly maxIntervalMs: number;
 
@@ -44,6 +45,11 @@ export class SlidingWindowQueue {
     });
   }
 
+  /** A 429 applies to concurrent requests sharing this host too. */
+  deferFor(ms: number): void {
+    if (Number.isFinite(ms) && ms > 0) this.blockedUntil = Math.max(this.blockedUntil, Date.now() + ms);
+  }
+
   private prune(now: number): void {
     const cutoff = now - this.maxIntervalMs;
     let i = 0;
@@ -53,7 +59,7 @@ export class SlidingWindowQueue {
 
   /** Milliseconds to wait before the next request is allowed across all windows. */
   private waitMs(now: number): number {
-    let wait = 0;
+    let wait = Math.max(0, this.blockedUntil - now);
     const len = this.hits.length;
     for (const w of this.windows) {
       const cutoff = now - w.intervalMs;

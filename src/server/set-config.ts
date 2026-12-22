@@ -235,6 +235,14 @@ export const SET_CONFIGS: Record<number, SetConfig> = {
       ].join('\n'),
     },
   },
+  19: {
+    setNumber: 19,
+    heroAugmentChampions: [], damageItems: [], augmentGatedUnits: [],
+    mechanicItemPatterns: [], traitMultipliers: [], inferredVariants: [],
+    traitValueIcons: {}, traitDescriptionExtra: {},
+    // Data Dragon exports only the current set, including DA_Component_*.
+    itemIdPrefixes: ['DA_', 'TFT_Emblem_'],
+  },
 };
 
 // ── Accessors (memoized Sets; warn once per unknown set) ─────────────────────
@@ -300,6 +308,12 @@ export function itemIdPrefixes(setNumber: number): readonly string[] {
   const cfg = config(setNumber);
   const prefixes = cfg?.itemIdPrefixes ?? [];
   return prefixes.length ? prefixes : [`TFT${setNumber}_Item_`];
+}
+
+// Legacy CDragon includes high-cost summons and anvils. Unreal's champion
+// export contains playable units above the former shop cap (e.g. Sona).
+export function playableCost(setNumber: number, cost: number): boolean {
+  return cost > 0 && (setNumber >= 19 || cost <= 5);
 }
 
 /** True when `itemId` belongs to this set (or the cross-set item pool). */

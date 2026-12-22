@@ -262,13 +262,13 @@ export default async function CrawlHealthPage() {
         <h2>Per-board tier coverage</h2>
         <p className="ops-empty">
           {h.tierCoverage.withTier.toLocaleString()} of {h.tierCoverage.boards.toLocaleString()}{' '}
-          live-set boards carry their player&apos;s own tier
+          ranked boards from full lobbies on the current patch have a recorded player tier
           {h.tierCoverage.boards > 0
             ? ` (${((h.tierCoverage.withTier / h.tierCoverage.boards) * 100).toFixed(1)}%)`
             : ''}
-          . The rank bucket is the tier of the player the crawl drained to reach a lobby; this
-          is the tier of the player who actually played the board, and the cumulative scopes
-          select on it. It rises on its own as the crawl resolves more accounts.
+          . Missing tiers affect {(h.tierCoverage.boards - h.tierCoverage.withTier).toLocaleString()} boards
+          across {h.tierCoverage.missingPlayers.toLocaleString()} players. Rank resolution uses the
+          tier at lookup time. Each completed job reports the number of boards updated.
         </p>
       </div>
     </section>

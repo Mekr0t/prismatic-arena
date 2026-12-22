@@ -96,9 +96,8 @@ export async function getLineDetail(
   const lineId = lineIdFromKey(key);
   if (lineId === null) return null;
 
-  const cat = await getCatalog();
-  const unitTraits = await unitTraitMap(cat.setNumber);
   const lines = await query<{
+    set_number: number;
     id: number;
     patch_id: number;
     name: string;
@@ -110,13 +109,14 @@ export async function getLineDetail(
     patch: string;
   }>(
     `SELECT cl.id, cl.patch_id, cl.name, cl.slug, cl.carries, cl.trait_id, cl.core_units,
-            cl.example_board, p.patch
+            cl.example_board, p.patch, cl.set_number
        FROM comp_lines cl JOIN patches p ON p.id = cl.patch_id
       WHERE cl.id = $1`,
     [lineId],
   );
   if (lines.length === 0) return null;
   const line = lines[0];
+  const [cat, unitTraits] = await Promise.all([getCatalog(line.set_number), unitTraitMap(line.set_number)]);
 
   // Region defaults to whichever super-region has the most boards for this line,
   // so a link without one lands somewhere populated rather than on an arbitrary

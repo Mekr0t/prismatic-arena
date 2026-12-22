@@ -53,9 +53,11 @@ Points worth calling out:
   it never shares the app's `ioredis` instance.
 - **The derived stages are a chain, not a schedule.** Only the head is
   scheduled; each stage advances the next on success.
-- **Static game data comes from CommunityDragon**, loaded by
-  `npm run data:load` behind a roster gate — CDragon publishes a stub for the
-  next set weeks early, and loading it would overwrite the live catalog.
+- **Static game data** for `SET_NUMBER=19` comes from Riot Data Dragon with
+  structured data from Tencent. TFT Academy supplies English abilities and missing fields.
+  LUM.GG fills unresolved numeric references. Check the
+  feeds with `npx tsx scripts/_set-readiness.ts 19` before loading. Earlier sets
+  use CommunityDragon. Both paths validate the roster before writing.
 
 Full architecture notes, every exported function, and the invariants live in
 [`SYSTEM_MANUAL.md`](SYSTEM_MANUAL.md).
@@ -74,8 +76,8 @@ Redis (`ioredis`) · BullMQ · plain global CSS, no framework
 ```bash
 npm install
 cp .env.example .env      # then fill in RIOT_API_KEY, DATABASE_URL, REDIS_URL
-npm run db:migrate        # apply migrations to an empty database
-npm run data:load         # load the static unit/trait/item catalog from CDragon
+npm run db:migrate        # apply pending migrations before starting the app and worker
+npm run data:load         # load the configured set's game catalog
 npm run dev               # http://localhost:3000
 ```
 
@@ -94,9 +96,10 @@ development key survives it. Widen it via the `CRAWL_*` variables in
 | Command | Purpose |
 |---|---|
 | `npm run dev` / `build` / `start` | Next.js |
-| `npm run worker` | Background ingest process |
+| `npm run worker` | Supervised ingest process. Keep the supervisor running. Ctrl+C stops it. |
+| `npm run worker:now` | Same supervision with a single immediate pipeline pass at startup |
 | `npm run db:migrate` | Apply `db/migrations/*.sql` (forward-only) |
-| `npm run data:load` | Load static game catalog from CommunityDragon |
+| `npm run data:load` | Load the configured set's static game catalog |
 | `npm test` | `node:test` suite via tsx |
 | `npm run typecheck` / `lint` | `tsc --noEmit` / ESLint 9 |
 | `npm run merge:eval` | Score the archetype merger against labelled pairs |
@@ -121,4 +124,7 @@ every module, its exports, and the invariants they rely on.
 
 Prismatic Arena isn’t endorsed by Riot Games. Riot Games and all associated properties are
 trademarks or registered trademarks of Riot Games, Inc. Game assets are served
-from CommunityDragon.
+from Riot Data Dragon and CommunityDragon. Additional game data comes from
+[Tencent](https://game.gtimg.cn/images/lol/act/img/tft/js/chess.js),
+[TFT Academy](https://tftacademy.com/learn/new-set/traits) and [LUM.GG](https://lum.gg/tft).
+For unresolved Unreal curve values the loader checks the matching [LUM.GG](https://lum.gg/tft/traits/set19/hyperpop) trait or item page.

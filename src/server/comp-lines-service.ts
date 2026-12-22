@@ -159,8 +159,6 @@ export function buildExampleTeam(
 }
 
 export async function getLineTierList(q: TierListQuery = {}): Promise<TierListVM> {
-  const cat = await getCatalog();
-  const unitTraits = await unitTraitMap(cat.setNumber);
   const empty: TierListVM = {
     selection: null,
     options: { patches: [], regions: [], buckets: [] },
@@ -172,8 +170,8 @@ export async function getLineTierList(q: TierListQuery = {}): Promise<TierListVM
   };
 
   // Scopes that actually have elected lines behind them.
-  const scopes = await query<{ patch_id: number; patch: string; label: string | null; is_current: boolean; region: string; boards: number }>(
-    `SELECT p.id AS patch_id, p.patch, p.label, p.is_current, ls.region, SUM(ls.n)::int AS boards
+  const scopes = await query<{ set_number: number; patch_id: number; patch: string; label: string | null; is_current: boolean; region: string; boards: number }>(
+    `SELECT p.id AS patch_id, p.patch, p.label, p.is_current, ls.region, SUM(ls.n)::int AS boards, p.set_number
        FROM line_stats ls
        JOIN patches p ON p.id = ls.patch_id
       GROUP BY 1,2,3,4,5
@@ -196,6 +194,8 @@ export async function getLineTierList(q: TierListQuery = {}): Promise<TierListVM
     (a, b) => Number(b.isCurrent) - Number(a.isCurrent) || b.patchId - a.patchId,
   );
   const chosenPatch = q.patchId && patchMap.has(q.patchId) ? q.patchId : patches[0].patchId;
+  const setNumber = scopes.find(s => s.patch_id === chosenPatch)!.set_number;
+  const [cat, unitTraits] = await Promise.all([getCatalog(setNumber), unitTraitMap(setNumber)]);
 
   const regionBoards = new Map<string, number>();
   for (const s of scopes) {

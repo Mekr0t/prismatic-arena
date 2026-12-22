@@ -11,6 +11,8 @@ export const COMPONENT_IDS = new Set([
   'TFT_Item_FryingPan',
 ]);
 
+for (const id of [...COMPONENT_IDS]) COMPONENT_IDS.add(id.replace('TFT_Item_', 'DA_Component_'));
+
 // Superset used when counting "completed" items on a board: components plus
 // EmptyBag (a filler slot in match data, not a buildable component). Everything
 // NOT in this set (finished items, radiants, artifacts, trait emblems) counts
@@ -24,7 +26,7 @@ export const COMPONENT_ITEMS = new Set([...COMPONENT_IDS, 'TFT_Item_EmptyBag']);
 // Collector = TFT4_Item_OrnnTheCollector) and event variants
 // (TFTEventPM_Item_Artifact_*). Used to classify Library items and to keep
 // artifacts out of example-board "recommended" item sets.
-export const ARTIFACT_ID_RE = /_Item_Artifact_|_Item_Ornn/i;
+export const ARTIFACT_ID_RE = /^DA_Artifact_|_Item_Artifact_|_Item_Ornn/i;
 export function isArtifactItem(itemId: string): boolean {
   return ARTIFACT_ID_RE.test(itemId);
 }

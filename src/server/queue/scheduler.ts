@@ -30,18 +30,7 @@ import { CRAWL } from '@/config/crawl';
 import type { LadderCrawlJob } from './stages/ladder-crawl';
 import type { ClusterJob } from './stages/cluster';
 
-const minutes = (v: string | undefined, fallback: number): number => {
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-};
-
-// Cadences in minutes (env-overridable). SCHED_PIPELINE_MIN paces the whole
-// derived-stats chain; it falls back to the old SCHED_CLUSTER_MIN so an existing
-// .env keeps working without edits.
-const SCHEDULE = {
-  crawlMin: minutes(process.env.SCHED_CRAWL_MIN, 30),
-  pipelineMin: minutes(process.env.SCHED_PIPELINE_MIN ?? process.env.SCHED_CLUSTER_MIN, 60),
-} as const;
+import { SCHEDULE } from './worker-health';
 
 const MIN_MS = 60_000;
 
@@ -62,6 +51,7 @@ const RETAIN = {
 // than creating a duplicate schedule.
 const SCHED_ID = {
   crawl: 'sched:ladder-crawl',
+  rank: 'sched:rank-resolve',
   pipeline: 'sched:cluster', // kept: the head still runs on the cluster queue
 } as const;
 
@@ -79,6 +69,7 @@ const LEGACY = [
  *  workers carry the schedule forward. */
 export async function registerSchedules(): Promise<void> {
   const crawlQ = makeQueue(QUEUE.ladderCrawl);
+  const rankQ = makeQueue(QUEUE.rankResolve);
   const headQ = makeQueue(CHAIN_HEAD);
   const legacyQs = LEGACY.map((l) => ({ ...l, q: makeQueue(l.queue) }));
   try {
@@ -94,10 +85,12 @@ export async function registerSchedules(): Promise<void> {
         { name: 'crawl', data: { platform } satisfies LadderCrawlJob, opts: RETAIN },
       );
     }
+    await rankQ.upsertJobScheduler(SCHED_ID.rank, { every: SCHEDULE.rankMin * MIN_MS },
+      { name: QUEUE.rankResolve, data: {}, opts: RETAIN });
     await headQ.upsertJobScheduler(
       SCHED_ID.pipeline,
       { every: SCHEDULE.pipelineMin * MIN_MS },
-      { name: 'cluster', data: {} satisfies ClusterJob, opts: RETAIN },
+      { name: 'cluster', data: { setNumber: workerSet() } satisfies ClusterJob, opts: RETAIN },
     );
 
     // The crawl scheduler used to be a single un-suffixed id. Left in Redis it
@@ -121,10 +114,10 @@ export async function registerSchedules(): Promise<void> {
 
     console.log(
       `[scheduler] registered — crawl ${SCHEDULE.crawlMin}m on ${CRAWL.platforms.join(', ')} · ` +
-        `pipeline ${SCHEDULE.pipelineMin}m (cluster → rollup → merge → trend-tier)`,
+        `pipeline ${SCHEDULE.pipelineMin}m (cluster → rollup → merge → trend-tier → elect)`,
     );
   } finally {
-    await Promise.all([crawlQ.close(), headQ.close(), ...legacyQs.map(({ q }) => q.close())]);
+    await Promise.all([crawlQ.close(), rankQ.close(), headQ.close(), ...legacyQs.map(({ q }) => q.close())]);
   }
 }
 
@@ -137,6 +130,7 @@ export async function clearSchedules(): Promise<void> {
     { q: crawlQueue, id: SCHED_ID.crawl },
     ...CRAWL.platforms.map((platform) => ({ q: crawlQueue, id: `${SCHED_ID.crawl}:${platform}` })),
     { q: makeQueue(CHAIN_HEAD), id: SCHED_ID.pipeline },
+    { q: makeQueue(QUEUE.rankResolve), id: SCHED_ID.rank },
     ...LEGACY.map((l) => ({ q: makeQueue(l.queue), id: l.id })),
   ];
   try {
@@ -153,3 +147,4 @@ export async function clearSchedules(): Promise<void> {
     await Promise.all([...new Set(entries.map(({ q }) => q))].map((q) => q.close()));
   }
 }
+import { workerSet } from './crawl-window';

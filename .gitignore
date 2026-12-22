@@ -36,3 +36,4 @@ photos/
 
 # Working notes kept on disk, not published
 AUDIT-*.md
+.tft-data/

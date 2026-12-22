@@ -13,6 +13,16 @@ const elapsed = async (fn: () => Promise<unknown>): Promise<number> => {
   return Date.now() - t0;
 };
 
+test('Retry-After holds concurrent callers and shorter responses cannot cancel it', async () => {
+  const q = new SlidingWindowQueue([{ limit: 10, intervalMs: 200 }]);
+  const ms = await elapsed(async () => {
+    q.deferFor(60);
+    q.deferFor(1);
+    await Promise.race([q.acquire(1), q.acquire(2)]);
+  });
+  assert.ok(ms >= 55);
+});
+
 test('the first `limit` acquires are immediate', async () => {
   const q = new SlidingWindowQueue([{ limit: 3, intervalMs: 200 }]);
   const ms = await elapsed(() => Promise.all([q.acquire(), q.acquire(), q.acquire()]));

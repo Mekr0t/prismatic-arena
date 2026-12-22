@@ -5,6 +5,8 @@
 // small tweak (same caveat as the static-data loader).
 export function iconUrl(path?: string | null): string | null {
   if (!path) return null;
+  if (/^https:\/\/ddragon\.leagueoflegends\.com\/cdn\/\d+\.\d+\.\d+\/img\/tft-[a-z-]+\/[\w.+-]+\.png$/.test(path)) return path;
+  if (/^https?:/i.test(path)) return null;
   let p = path.toLowerCase().replace(/^\/+/, '');
   p = p.replace(/\.(dds|tex)$/i, '.png');
   if (!p.endsWith('.png')) p += '.png';

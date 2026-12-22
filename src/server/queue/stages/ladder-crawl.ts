@@ -7,6 +7,8 @@ import { bucketForTier, tierInScope } from '@/config/rank-buckets';
 import { makeQueue, QUEUE } from '../queues';
 import type { JobContext } from '../job-tracking';
 import type { MatchFetchJob } from './match-fetch';
+import { crawlWindow } from '../crawl-window';
+import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 
 // Stage 1 (producer) — FRONTIER-DRAINING crawl.
 //
@@ -94,7 +96,8 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     //    bounds the fetch budget by it). It used to run inside every
     //    match-persist transaction, where it deadlocked against the pipeline
     //    stages — see advanceCurrentPatch's header.
-    const flagged = await advanceCurrentPatch();
+    const scope = await crawlWindow();
+    const flagged = scope.since === undefined ? await advanceCurrentPatch() : null;
     if (flagged?.changed) console.log(`[ladder-crawl] current patch advanced to ${flagged.patch}`);
 
     // 1) DISCOVER — register apex ladder puuids as uncrawled candidates. One
@@ -112,17 +115,23 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
         .filter((p): p is string => typeof p === 'string' && p.length > 0);
       if (puuids.length > 0) {
         await query(
-          `INSERT INTO accounts (puuid, routing, tier, tier_checked_at)
-           SELECT unnest($1::text[]), $2, $3, now()
+          `INSERT INTO accounts (puuid, routing, tier, tier_checked_at, crawl_set, crawl_platform)
+           SELECT unnest($1::text[]), $2, $3, now(), $4, $5
            ON CONFLICT (puuid) DO UPDATE
-             SET tier = EXCLUDED.tier, tier_checked_at = now()`,
-          [puuids, route, tier.toUpperCase()],
+             SET tier = EXCLUDED.tier, tier_checked_at = now(), routing = EXCLUDED.routing,
+                 crawl_set = COALESCE(EXCLUDED.crawl_set, accounts.crawl_set),
+                 crawl_platform = EXCLUDED.crawl_platform`,
+          [puuids, route, tier.toUpperCase(), scope.set ?? null, platform],
         );
       }
     }
 
     // Current-patch-only boundary for every ids pull this pass (see above).
-    const sinceEpoch = await currentPatchStart();
+    // Discovery and tier stamping still run when consumers are backed up.
+    const capacity = Math.max(0, envInt('CRAWL_MAX_WAITING', 100) - await matchFetchQueue.getWaitingCount());
+    const enqueueLimit = Math.min(capacity, CRAWL.maxPuuidsPerRun);
+    const sinceEpoch = enqueueLimit === 0 ? null : scope.since === undefined
+      ? await currentPatchStart() : Math.floor(scope.since / 1000);
     if (sinceEpoch !== null) {
       console.log(
         `[ladder-crawl] current-patch-only: fetching games since ${new Date(sinceEpoch * 1000).toISOString()}`,
@@ -164,15 +173,17 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     // left alone far longer, because re-resolving it spends a Riot call to learn
     // what we already knew. One TTL for both is what let the drain re-check the
     // same low-elo accounts every few days forever.
-    const seeds = await query<{ puuid: string; tier: string | null; tier_fresh: boolean }>(
+    const seeds = enqueueLimit === 0 ? [] : await query<{ puuid: string; tier: string | null; tier_fresh: boolean }>(
       `SELECT puuid, tier,
               (tier_checked_at IS NOT NULL
                AND tier_checked_at > now() - make_interval(hours =>
                      CASE WHEN tier IS NOT NULL AND upper(tier) = ANY($4::text[])
                           THEN $3::int ELSE $5::int END)) AS tier_fresh
          FROM accounts
-        WHERE last_crawled_at IS NULL
-           OR last_crawled_at < now() - make_interval(hours => $2::int)
+        WHERE routing = $6
+          AND ($7::int IS NULL OR (crawl_set = $7 AND crawl_platform = $8))
+          AND (last_crawled_at IS NULL
+           OR last_crawled_at < now() - make_interval(hours => $2::int))
         ORDER BY (tier IS NOT NULL AND upper(tier) = ANY($4::text[])) DESC,
                  (tier IS NULL) DESC,
                  last_crawled_at ASC NULLS FIRST
@@ -183,6 +194,9 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
         tierTtlHours,
         scopeUpper,
         CRAWL.outOfScopeTtlHours,
+        route,
+        scope.set ?? null,
+        platform,
       ],
     );
 
@@ -199,7 +213,7 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
 
     for (const seed of seeds) {
       const { puuid } = seed;
-      if (enqueued >= CRAWL.maxPuuidsPerRun || fetchBudget <= 0) break;
+      if (enqueued >= enqueueLimit || fetchBudget <= 0) break;
 
       // RANK GATE. One league.byPuuid call per candidate — against the ~20 match
       // calls that candidate is about to cost, roughly 5 % overhead — resolves
@@ -270,6 +284,11 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
           Priority.BATCH,
         );
       } catch (err) {
+        if (err instanceof RiotApiError && (err.status === 401 || err.status === 403)) throw err;
+        if (!(err instanceof RiotApiError) || err.status === 429 || err.status >= 500) {
+          console.warn('[ladder-crawl] temporary match-list failure, retaining crawl slot');
+          break;
+        }
         // One bad seed (malformed puuid, deleted account, etc.) must not abort
         // the whole drain pass — that leaves every seed after it un-crawled too,
         // and since it stays NULL it jumps back to the front next run, wedging
@@ -288,11 +307,13 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
       // The bucket now travels PER SEED, from that player's resolved tier —
       // it used to be one constant for the whole pass, derived from config
       // rather than from data.
-      const job: MatchFetchJob = { platform, puuid, matchIds, bucket: bucketForTier(tier) };
+      const job: MatchFetchJob = { platform, puuid, matchIds, bucket: bucketForTier(tier), since: scope.since };
       await matchFetchQueue.add('fetch', job, {
         jobId: `mf:${platform}:${puuid}`,
         removeOnComplete: true, // free the id so a later re-crawl can re-enqueue
-        removeOnFail: { count: 500 },
+        // A retained terminal failure blocks this stable ID on the next crawl.
+        // ingestion_jobs keeps the history after BullMQ exhausts retries.
+        removeOnFail: true,
         // match-fetch throws only when EVERY id failed — an outage or a dead
         // key. Its comment has always said "throw so BullMQ retries", but with
         // no attempts option it never did, and one transport blip failed the
@@ -329,13 +350,16 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
          SELECT mp.id, upper(a.tier) AS tier
            FROM match_participants mp
            JOIN accounts a ON a.puuid = mp.puuid AND a.tier IS NOT NULL
-          WHERE mp.tier IS NULL
+           JOIN matches m ON m.match_id = mp.match_id
+           JOIN patches live ON live.id = m.patch_id AND live.is_current
+          WHERE mp.tier IS NULL AND m.queue_id = $2 AND m.player_count = 8
+            AND ($3::int IS NULL OR m.set_number = $3)
           LIMIT $1
        )
        UPDATE match_participants mp SET tier = p.tier
-         FROM pending p WHERE p.id = mp.id
+         FROM pending p WHERE p.id = mp.id AND mp.tier IS NULL
        RETURNING mp.id`,
-      [stampLimit],
+      [stampLimit, RANKED_TFT_QUEUE_ID, scope.set ?? null],
     );
     if (stamped.length > 0) {
       console.log(`[ladder-crawl] stamped ${stamped.length} board(s) with a newly resolved tier`);
