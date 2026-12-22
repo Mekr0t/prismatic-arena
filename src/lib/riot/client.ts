@@ -95,7 +95,8 @@ const summonerIdSeg = (v: string) => safeSegment(v, ID_TOKEN_RE, 'summoner id');
 // ── API-usage telemetry (M3 ops panel) ──────────────────────────────────────
 // Every real HTTP call to Riot is counted into a per-minute bucket keyed by
 // (region, method); 429s are tracked separately so the admin panel can see
-// rate-limit pressure. Writes are fire-and-forget on purpose: ops telemetry
+// rate-limit pressure, and 400 / auth / 5xx so a dead key or stale PUUIDs do
+// not look like healthy traffic. Writes are fire-and-forget on purpose: ops telemetry
 // must never add latency to, or throw inside, a user-facing Riot call. At
 // dev-key volume one upsert per call is trivial; the production-scale version
 // would batch these through a Redis counter (not needed yet).
@@ -115,15 +116,32 @@ function methodLabel(path: string): string {
   return 'other';
 }
 
-/** Fire-and-forget per-minute upsert of request + 429 counts. Never awaited. */
-function recordUsage(regionKey: string, path: string, is429: boolean): void {
+export type UsageErrorClass = 'rate429' | 'err400' | 'errAuth' | 'err5xx';
+
+/** Which api_usage error column a response status counts toward, if any. 404 is
+ *  a normal answer (unknown id, no matches), so it is deliberately none. */
+export function classifyStatus(status: number): UsageErrorClass | null {
+  if (status === 429) return 'rate429';
+  if (status === 400) return 'err400';
+  if (status === 401 || status === 403) return 'errAuth';
+  if (status >= 500) return 'err5xx';
+  return null;
+}
+
+/** Fire-and-forget per-minute upsert of request + error counts. Never awaited. */
+function recordUsage(regionKey: string, path: string, status: number): void {
+  const kind = classifyStatus(status);
   query(
-    `INSERT INTO api_usage (window_start, region, method, request_count, rate_429)
-     VALUES (date_trunc('minute', now()), $1, $2, 1, $3)
+    `INSERT INTO api_usage (window_start, region, method, request_count, rate_429, err_400, err_auth, err_5xx)
+     VALUES (date_trunc('minute', now()), $1, $2, 1, $3, $4, $5, $6)
      ON CONFLICT (window_start, region, method)
      DO UPDATE SET request_count = api_usage.request_count + 1,
-                   rate_429      = api_usage.rate_429 + EXCLUDED.rate_429`,
-    [regionKey, methodLabel(path), is429 ? 1 : 0],
+                   rate_429      = api_usage.rate_429 + EXCLUDED.rate_429,
+                   err_400       = api_usage.err_400 + EXCLUDED.err_400,
+                   err_auth      = api_usage.err_auth + EXCLUDED.err_auth,
+                   err_5xx       = api_usage.err_5xx + EXCLUDED.err_5xx`,
+    [regionKey, methodLabel(path), ...(['rate429', 'err400', 'errAuth', 'err5xx'] as const)
+      .map((column) => (kind === column ? 1 : 0))],
   ).catch(() => {
     // Swallow: telemetry failures (e.g. table missing) must not affect requests.
   });
@@ -190,7 +208,7 @@ async function request<T>(opts: RequestOpts): Promise<T | null> {
     }
 
     // Count every real HTTP call (incl. 404s and each 429 retry) against usage.
-    recordUsage(regionKey, path, res.status === 429);
+    recordUsage(regionKey, path, res.status);
 
     // 404 is normal: unknown Riot ID, or a player with no matches.
     if (res.status === 404) return null;

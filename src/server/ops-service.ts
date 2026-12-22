@@ -1,96 +1,120 @@
 import { query } from '@/lib/db';
 import { redis } from '@/lib/redis';
-import { HEARTBEAT_KEY, staleLimits, workerHealth } from './queue/worker-health';
+import { HEARTBEAT_KEY, RESTARTING_KEY, staleLimits, workerHealth } from './queue/worker-health';
+import { workerSet } from './queue/crawl-window';
+import { envDefaults, getCrawlSettings } from './crawl-settings';
+import { getPauseState } from '@/server/worker-control';
+import { errorGroups, type ErrorGroup } from '@/server/jobs-service';
+import { STORED_LOOKBACK_DAYS } from '@/server/admin-problems';
 
-// Read-side service for the admin pipeline-health panel. Reads the two ops
-// tables from migration 0007 and shapes them into a plain, serializable VM.
-// api_usage is written by the Riot client; ingestion_jobs is written by the
-// M4 workers (empty until then — the panel renders that state cleanly).
+// Read-side service for the admin overview: everything the page shows and
+// everything admin-problems.ts judges. Each source is read on its own and may
+// come back null, because the page is opened precisely when something is broken
+// and one failed read must not blank the rest.
 
 const WINDOW_MINUTES = 60;
+const PAUSE_TIMEOUT_MS = 2_000;
+const FAILURES_SHOWN = 5;
 
-export interface UsageMinute {
-  minute: string; // ISO timestamp of the minute bucket
+export interface UsageCounts {
   requests: number;
-  errors: number; // 429s
+  err400: number;
+  errAuth: number;
+  err429: number;
+  err5xx: number;
 }
-export interface MethodUsage {
+export interface UsageMinute extends UsageCounts {
+  minute: string; // ISO timestamp of the minute bucket
+}
+export interface MethodUsage extends UsageCounts {
   method: string;
-  requests: number;
-  errors: number;
   lastSeen: string; // ISO
 }
 export interface UsageOverview {
   windowMinutes: number;
-  totalRequests: number;
-  total429: number;
+  totals: UsageCounts;
   peakPerMinute: number;
-  activeMethods: number;
   series: UsageMinute[]; // exactly WINDOW_MINUTES buckets, oldest → newest (gapless)
   byMethod: MethodUsage[];
 }
-export interface JobRow {
-  id: number;
-  jobType: string;
-  region: string | null;
-  status: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  itemsDone: number;
-  errorCount: number;
-  createdAt: string;
+export interface IngestOverview {
+  /** When the crawler last stored a match, ISO; null when it has not within
+   *  STORED_LOOKBACK_DAYS. */
+  lastStoredAt: string | null;
+  /** False only when the matches table is empty. */
+  hasMatches: boolean;
+  storedLastHour: number;
+}
+export interface CurrentPatch {
+  patch: string;
+  setNumber: number;
+  releasedAt: string | null;
 }
 export interface JobTypeHealth {
   jobType: string;
   lastSuccess: string | null;
-  stale: boolean;
   staleAfterMinutes: number;
-}
-export interface JobsOverview {
-  recent: JobRow[];
-  health: JobTypeHealth[];
 }
 export interface OpsOverview {
   worker: Awaited<ReturnType<typeof workerHealth>>;
-  usage: UsageOverview;
-  jobs: JobsOverview;
+  pause: Awaited<ReturnType<typeof getPauseState>>;
+  /** Effective crawl interval; .env's when the stored settings cannot be read. */
+  crawlMin: number;
+  calendar: { requireCalendar: boolean; setNumber: number | undefined; invalidSet: boolean };
+  usage: UsageOverview | null;
+  ingest: IngestOverview | null;
+  currentPatches: CurrentPatch[] | null;
+  stages: JobTypeHealth[] | null;
+  /** The most frequent reasons of the last 24 hours. */
+  failures: ErrorGroup[] | null;
+  /** Names of the database reads that failed. */
+  unavailable: string[];
 }
 
-interface UsageMinuteRow {
-  minute: Date;
-  requests: number;
-  errors: number;
-}
-interface MethodUsageRow {
-  method: string;
-  requests: number;
-  errors: number;
-  last_seen: Date;
-}
-interface JobRowRaw {
-  id: number;
-  job_type: string;
-  region: string | null;
-  status: string;
-  started_at: Date | null;
-  finished_at: Date | null;
-  items_done: number;
-  error_count: number;
-  created_at: Date;
-}
-interface JobSuccessRow {
-  job_type: string;
-  last_success: Date | null;
+async function readPause(): Promise<OpsOverview['pause']> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      getPauseState(),
+      new Promise<OpsOverview['pause']>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'unavailable' }), PAUSE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    return { status: 'unavailable' };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export async function getOpsOverview(): Promise<OpsOverview> {
-  const [worker, minutes, methods, recentJobs, successes] = await Promise.all([
-    workerHealth(() => redis.get(HEARTBEAT_KEY)),
+interface UsageRow {
+  requests: number;
+  err400: number;
+  err_auth: number;
+  err429: number;
+  err5xx: number;
+}
+
+const USAGE_SUMS = `
+  COALESCE(SUM(u.request_count), 0)::int AS requests,
+  COALESCE(SUM(u.err_400), 0)::int       AS err400,
+  COALESCE(SUM(u.err_auth), 0)::int      AS err_auth,
+  COALESCE(SUM(u.rate_429), 0)::int      AS err429,
+  COALESCE(SUM(u.err_5xx), 0)::int       AS err5xx`;
+
+const counts = (r: UsageRow): UsageCounts => ({
+  requests: r.requests,
+  err400: r.err400,
+  errAuth: r.err_auth,
+  err429: r.err429,
+  err5xx: r.err5xx,
+});
+
+async function readUsage(): Promise<UsageOverview> {
+  const [minutes, methods] = await Promise.all([
     // Gapless per-minute series over the window (minutes with no traffic = 0).
-    query<UsageMinuteRow>(
-      `SELECT gs AS minute,
-              COALESCE(SUM(u.request_count), 0)::int AS requests,
-              COALESCE(SUM(u.rate_429), 0)::int     AS errors
+    query<UsageRow & { minute: Date }>(
+      `SELECT gs AS minute, ${USAGE_SUMS}
        FROM generate_series(
               date_trunc('minute', now()) - make_interval(mins => $1 - 1),
               date_trunc('minute', now()),
@@ -101,78 +125,129 @@ export async function getOpsOverview(): Promise<OpsOverview> {
        ORDER BY gs ASC`,
       [WINDOW_MINUTES],
     ),
-    query<MethodUsageRow>(
-      `SELECT method,
-              SUM(request_count)::int AS requests,
-              SUM(rate_429)::int      AS errors,
-              MAX(window_start)       AS last_seen
-       FROM api_usage
-       WHERE window_start >= date_trunc('minute', now()) - make_interval(mins => $1 - 1)
-       GROUP BY method
-       ORDER BY requests DESC, method ASC`,
+    query<UsageRow & { method: string; last_seen: Date }>(
+      `SELECT u.method, ${USAGE_SUMS}, MAX(u.window_start) AS last_seen
+       FROM api_usage u
+       WHERE u.window_start >= date_trunc('minute', now()) - make_interval(mins => $1 - 1)
+       GROUP BY u.method
+       ORDER BY requests DESC, u.method ASC`,
       [WINDOW_MINUTES],
-    ),
-    query<JobRowRaw>(
-      `SELECT id::int AS id, job_type, region, status,
-              started_at, finished_at, items_done, error_count, created_at
-       FROM ingestion_jobs
-       ORDER BY created_at DESC
-       LIMIT 20`,
-    ),
-    query<JobSuccessRow>(
-      `SELECT job_type, MAX(finished_at) AS last_success
-       FROM ingestion_jobs
-       WHERE status = 'success'
-       GROUP BY job_type`,
     ),
   ]);
 
-  const series: UsageMinute[] = minutes.map((m) => ({
-    minute: m.minute.toISOString(),
-    requests: m.requests,
-    errors: m.errors,
-  }));
-  const totalRequests = series.reduce((s, m) => s + m.requests, 0);
-  const total429 = series.reduce((s, m) => s + m.errors, 0);
-  const peakPerMinute = series.reduce((mx, m) => Math.max(mx, m.requests), 0);
-
-  const byMethod: MethodUsage[] = methods.map((m) => ({
-    method: m.method,
-    requests: m.requests,
-    errors: m.errors,
-    lastSeen: m.last_seen.toISOString(),
-  }));
-
-  const usage: UsageOverview = {
+  const series = minutes.map((m) => ({ minute: m.minute.toISOString(), ...counts(m) }));
+  const totals: UsageCounts = { requests: 0, err400: 0, errAuth: 0, err429: 0, err5xx: 0 };
+  for (const m of series) {
+    for (const key of Object.keys(totals) as (keyof UsageCounts)[]) totals[key] += m[key];
+  }
+  return {
     windowMinutes: WINDOW_MINUTES,
-    totalRequests,
-    total429,
-    peakPerMinute,
-    activeMethods: byMethod.length,
+    totals,
+    peakPerMinute: series.reduce((mx, m) => Math.max(mx, m.requests), 0),
     series,
-    byMethod,
+    byMethod: methods.map((m) => ({ method: m.method, lastSeen: m.last_seen.toISOString(), ...counts(m) })),
+  };
+}
+
+// matches.ingested_at has no index, and this runs on every 15-second refresh, so
+// the crawler's own job rows answer instead: they are indexed by type and time,
+// and a profile page storing a match cannot hide a stalled crawl behind them.
+// For the same reason there is no fallback to matches: it is only asked whether
+// it holds anything, to tell a new install from a long stall.
+async function readIngest(): Promise<IngestOverview> {
+  const [row] = await query<{ last: Date | null; hour: number; has_matches: boolean }>(
+    `SELECT (SELECT finished_at FROM ingestion_jobs
+              WHERE job_type = 'match-fetch' AND items_done > 0 AND finished_at IS NOT NULL
+                AND created_at > now() - make_interval(days => $1::int)
+              ORDER BY created_at DESC LIMIT 1) AS last,
+            (SELECT COALESCE(SUM(items_done), 0)::int FROM ingestion_jobs
+              WHERE job_type = 'match-fetch' AND created_at > now() - interval '3 hours'
+                AND finished_at > now() - interval '1 hour') AS hour,
+            EXISTS (SELECT 1 FROM matches) AS has_matches`,
+    [STORED_LOOKBACK_DAYS],
+  );
+  return {
+    lastStoredAt: row.last?.toISOString() ?? null,
+    hasMatches: row.has_matches,
+    storedLastHour: row.hour,
+  };
+}
+
+async function readCurrentPatches(): Promise<CurrentPatch[]> {
+  const rows = await query<{ patch: string; set_number: number; released_at: Date | null }>(
+    'SELECT patch, set_number, released_at FROM patches WHERE is_current',
+  );
+  return rows.map((r) => ({
+    patch: r.patch,
+    setNumber: r.set_number,
+    releasedAt: r.released_at?.toISOString() ?? null,
+  }));
+}
+
+async function readStages(schedule: Parameters<typeof staleLimits>[0], platforms: string[]): Promise<JobTypeHealth[]> {
+  // A ladder-crawl job for a region no longer in scope exits early and is still
+  // recorded as a success; counting it would make the crawl look fresher than it is.
+  const successes = await query<{ job_type: string; last_success: Date | null }>(
+    `SELECT job_type, MAX(finished_at) AS last_success
+     FROM ingestion_jobs
+     WHERE status = 'success'
+       AND (job_type <> 'ladder-crawl' OR region IS NULL OR region = ANY($1::text[]))
+     GROUP BY job_type`,
+    [platforms],
+  );
+  return Object.entries(staleLimits(schedule)).map(([jobType, staleAfterMinutes]) => ({
+    jobType,
+    staleAfterMinutes,
+    lastSuccess: successes.find((s) => s.job_type === jobType)?.last_success?.toISOString() ?? null,
+  }));
+}
+
+function readCalendar(): OpsOverview['calendar'] {
+  const requireCalendar = process.env.CRAWL_REQUIRE_CALENDAR === 'true';
+  try {
+    return { requireCalendar, setNumber: workerSet(), invalidSet: false };
+  } catch {
+    return { requireCalendar, setNumber: undefined, invalidSet: true };
+  }
+}
+
+export async function getOpsOverview(): Promise<OpsOverview> {
+  const unavailable: string[] = [];
+  const attempt = async <T>(name: string, work: Promise<T>): Promise<T | null> => {
+    try {
+      return await work;
+    } catch (err) {
+      console.error(`[ops] could not read ${name}:`, err);
+      unavailable.push(name);
+      return null;
+    }
   };
 
-  const nowMs = Date.now();
-  const health: JobTypeHealth[] = Object.entries(staleLimits()).map(([jobType, staleAfterMinutes]) => {
-    const last = successes.find(s => s.job_type === jobType)?.last_success;
-    return { jobType, staleAfterMinutes, lastSuccess: last?.toISOString() ?? null,
-      stale: !last || nowMs - last.getTime() > staleAfterMinutes * 60000 };
-  });
+  const settings = attempt('crawler settings', getCrawlSettings());
+  const [effective, worker, pause, usage, ingest, currentPatches, stages, failures] = await Promise.all([
+    settings,
+    workerHealth(() => redis.mget(HEARTBEAT_KEY, RESTARTING_KEY)),
+    readPause(),
+    attempt('Riot request counters', readUsage()),
+    attempt('stored matches', readIngest()),
+    attempt('patches', readCurrentPatches()),
+    attempt('job freshness', settings.then((s) => {
+      const schedule = s ?? envDefaults();
+      return readStages(schedule, schedule.platforms);
+    })),
+    attempt('failed jobs', errorGroups('24h').then((r) => r.groups.slice(0, FAILURES_SHOWN))),
+  ]);
 
-  const recent: JobRow[] = recentJobs.map((j) => ({
-    id: j.id,
-    jobType: j.job_type,
-    region: j.region,
-    status: j.status,
-    startedAt: j.started_at ? j.started_at.toISOString() : null,
-    finishedAt: j.finished_at ? j.finished_at.toISOString() : null,
-    itemsDone: j.items_done,
-    errorCount: j.error_count,
-    createdAt: j.created_at.toISOString(),
-  }));
-
-  const jobs: JobsOverview = { recent, health };
-
-  return { usage, jobs, worker };
+  return {
+    worker,
+    pause,
+    crawlMin: (effective ?? envDefaults()).crawlMin,
+    calendar: readCalendar(),
+    usage,
+    ingest,
+    currentPatches,
+    stages,
+    failures,
+    unavailable,
+  };
 }

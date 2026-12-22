@@ -12,6 +12,18 @@ export interface JobContext {
   setItems(n: number): void;
 }
 
+/** Long enough for a Riot URL with a PUUID in it, short enough that a queue
+ *  failing hundreds of times does not bloat the table. */
+const MAX_ERROR_CHARS = 500;
+
+function errorText(err: unknown): string {
+  const text = err instanceof Error ? err.message || err.name : String(err);
+  // The key travels in a header and should never reach a message; this is the
+  // one place a message becomes durable, so it is scrubbed regardless. NUL is
+  // rejected by Postgres text and would lose the whole UPDATE.
+  return text.replace(/RGAPI-[\w-]+/g, 'RGAPI-[redacted]').replaceAll('\0', '').slice(0, MAX_ERROR_CHARS);
+}
+
 export async function withJobTracking<T>(
   jobType: string,
   region: string | null,
@@ -37,7 +49,7 @@ export async function withJobTracking<T>(
     if (id) {
       await query(
         `UPDATE ingestion_jobs
-         SET status = 'success', finished_at = now(), items_done = $2
+         SET status = 'success', finished_at = now(), items_done = $2, error = NULL
          WHERE id = $1`,
         [id, items],
       );
@@ -45,13 +57,19 @@ export async function withJobTracking<T>(
     return result;
   } catch (err) {
     if (id) {
-      await query(
-        `UPDATE ingestion_jobs
-         SET status = 'failed', finished_at = now(),
-             items_done = $2, error_count = error_count + 1
-         WHERE id = $1`,
-        [id, items],
-      );
+      // The job's own failure is the one worth propagating: an outage that
+      // broke the work usually breaks this write too.
+      try {
+        await query(
+          `UPDATE ingestion_jobs
+           SET status = 'failed', finished_at = now(),
+               items_done = $2, error_count = error_count + 1, error = $3
+           WHERE id = $1`,
+          [id, items, errorText(err)],
+        );
+      } catch (recordError) {
+        console.error(`[job-tracking] could not record ${jobType} failure:`, recordError);
+      }
     }
     throw err; // rethrow so BullMQ also records the job as failed
   }
@@ -81,7 +99,8 @@ export async function withJobTracking<T>(
 export async function reconcileStuckJobs(olderThanMinutes: number): Promise<number> {
   const rows = await query<{ id: string }>(
     `UPDATE ingestion_jobs
-        SET status = 'failed', finished_at = now(), error_count = error_count + 1
+        SET status = 'failed', finished_at = now(), error_count = error_count + 1,
+            error = 'Worker stopped before this run finished'
       WHERE status = 'running'
         AND started_at < now() - ($1::int * interval '1 minute')
       RETURNING id`,

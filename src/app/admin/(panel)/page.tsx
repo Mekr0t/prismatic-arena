@@ -1,9 +1,14 @@
-import { getOpsOverview } from '@/server/ops-service';
+import Link from 'next/link';
+import {
+  detectProblems, loadProblemInput, stageStatus, STORED_LOOKBACK_DAYS, type Severity,
+} from '@/server/admin-problems';
+import type { UsageCounts } from '@/server/ops-service';
 import { HEARTBEAT_SECONDS, OFFLINE_SECONDS } from '@/server/queue/worker-health';
 import { AutoRefresh } from '@/components/admin/AutoRefresh';
+import { WorkerControls } from '@/components/admin/WorkerControls';
 
 export const dynamic = 'force-dynamic';
-export const metadata = { title: 'Admin — Pipeline health' };
+export const metadata = { title: 'Admin — Overview' };
 
 function rel(iso: string | null): string {
   if (!iso) return '—';
@@ -18,15 +23,41 @@ function rel(iso: string | null): string {
   return `${Math.floor(h / 24)}d ago`;
 }
 
-const STATUS_BADGE: Record<string, string> = {
-  success: 'badge badge-success',
-  failed: 'badge badge-failed',
-  running: 'badge badge-running',
-  queued: 'badge badge-queued',
+// The word carries the severity; the colour only repeats it.
+const NOTICE: Record<Severity, { className: string; label: string }> = {
+  error: { className: 'ops-notice is-error', label: 'Error' },
+  warn: { className: 'ops-notice is-warn', label: 'Warning' },
+  info: { className: 'ops-notice', label: 'Note' },
 };
 
+const STAGE_BADGE = {
+  fresh: 'badge badge-success',
+  stale: 'badge badge-stale',
+  paused: 'badge badge-queued',
+} as const;
+
+const WORKER_BADGE = {
+  Online: 'badge badge-success',
+  Restarting: 'badge badge-stale',
+  Offline: 'badge badge-failed',
+  Unknown: 'badge badge-stale',
+} as const;
+
+/** Error kinds in stacking order, bottom first. */
+const ERROR_KINDS = [
+  { key: 'errAuth', label: 'auth', suffix: 'auth' },
+  { key: 'err400', label: '400', suffix: '400' },
+  { key: 'err429', label: '429', suffix: 'err' },
+  { key: 'err5xx', label: '5xx', suffix: '5xx' },
+] as const;
+
+const totalErrors = (c: UsageCounts) => ERROR_KINDS.reduce((n, k) => n + c[k.key], 0);
+
 export default async function AdminDashboardPage() {
-  const { usage, jobs, worker } = await getOpsOverview();
+  const data = await loadProblemInput();
+  const now = Date.now();
+  const problems = detectProblems(data, now);
+  const { usage, ingest, stages, failures, worker, pause } = data;
 
   // SVG bar-chart geometry (server-rendered; fills come from CSS classes).
   const W = 600;
@@ -35,30 +66,47 @@ export default async function AdminDashboardPage() {
   const padTop = 10;
   const padBottom = 18;
   const plotH = H - padTop - padBottom;
-  const slots = Math.max(usage.series.length, 1);
+  const slots = Math.max(usage?.series.length ?? 0, 1);
   const slotW = (W - padX * 2) / slots;
-  const peak = Math.max(usage.peakPerMinute, 1);
+  const peak = Math.max(usage?.peakPerMinute ?? 0, 1);
   const y0 = padTop + plotH;
-  const bars = usage.series.map((m, i) => {
+  const bars = (usage?.series ?? []).map((m, i) => {
     const x = padX + i * slotW + slotW * 0.15;
-    const bw = slotW * 0.7;
-    const totalH = (m.requests / peak) * plotH;
-    const errH = (m.errors / peak) * plotH;
-    const okH = Math.max(totalH - errH, 0);
-    return { i, x, bw, okY: y0 - totalH, okH, errY: y0 - errH, errH };
+    let top = y0;
+    const segment = (className: string, count: number) => {
+      const height = (count / peak) * plotH;
+      top -= height;
+      return { className, y: top, height };
+    };
+    const errors = ERROR_KINDS.map((k) => segment(`bar-${k.suffix}`, m[k.key]));
+    const ok = segment('bar-ok', Math.max(m.requests - totalErrors(m), 0));
+    return { i, x, segments: [...errors, ok].filter((s) => s.height > 0) };
   });
 
   return (
     <section className="ops">
       <div className="ops-head">
-        <h1>Pipeline health</h1>
+        <h1>Overview</h1>
         <AutoRefresh seconds={HEARTBEAT_SECONDS} />
       </div>
 
-      <div className="ops-health-row ops-worker" role="status">
+      <div className="ops-problems" role="status">
+        {problems.length === 0 ? (
+          <div className="ops-notice is-ok">No problems detected</div>
+        ) : (
+          problems.map((p) => (
+            <div key={p.id} className={NOTICE[p.severity].className}>
+              <strong>{NOTICE[p.severity].label}: {p.title}.</strong> {p.detail}
+              {p.command ? <> <code>{p.command}</code></> : null}
+              {p.href ? <> <Link href={p.href}>{p.linkLabel ?? p.href}</Link></> : null}
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="ops-health-row">
         <strong>Worker</strong>
-        <span className={worker.status === 'Online' ? STATUS_BADGE.success :
-          worker.status === 'Offline' ? STATUS_BADGE.failed : 'badge badge-stale'}>{worker.status}</span>
+        <span className={WORKER_BADGE[worker.status]}>{worker.status}</span>
         {worker.status === 'Online' ? <>
           <span className="dim">Heartbeat {rel(new Date(worker.beat.at).toISOString())}</span>
           <span className="mono">PID {worker.beat.pid}</span>
@@ -66,52 +114,60 @@ export default async function AdminDashboardPage() {
             'Restarts this session · ' + worker.beat.restarts}</span>
         </> : <span className="dim">{worker.status === 'Offline'
           ? 'No heartbeat in the last ' + OFFLINE_SECONDS + ' seconds'
-          : 'Cannot verify heartbeat in Redis'}</span>}
+          : worker.status === 'Restarting'
+            ? 'Finishing running jobs before the new worker starts'
+            : 'Cannot verify heartbeat in Redis'}</span>}
+      </div>
+
+      <div id="worker-controls">
+        <WorkerControls />
       </div>
 
       <div className="ops-grid">
         <div className="ops-card">
+          <span className="ops-label">Last match stored</span>
+          {ingest?.hasMatches && !ingest.lastStoredAt
+            ? <span>None in the last {STORED_LOOKBACK_DAYS} days</span>
+            : <span className="ops-n">{ingest ? rel(ingest.lastStoredAt) : '?'}</span>}
+        </div>
+        <div className="ops-card">
+          <span className="ops-label">Matches stored · 60m</span>
+          <span className="ops-n">{ingest ? ingest.storedLastHour.toLocaleString() : '?'}</span>
+        </div>
+        <div className="ops-card">
           <span className="ops-label">Requests · 60m</span>
-          <span className="ops-n">{usage.totalRequests}</span>
+          <span className="ops-n">{usage ? usage.totals.requests.toLocaleString() : '?'}</span>
         </div>
-        <div className={`ops-card${usage.total429 > 0 ? ' is-warn' : ''}`}>
-          <span className="ops-label">429s · 60m</span>
-          <span className="ops-n">{usage.total429}</span>
-        </div>
-        <div className="ops-card">
-          <span className="ops-label">Peak · req/min</span>
-          <span className="ops-n">{usage.peakPerMinute}</span>
-        </div>
-        <div className="ops-card">
-          <span className="ops-label">Methods active</span>
-          <span className="ops-n">{usage.activeMethods}</span>
-        </div>
+        {ERROR_KINDS.map((k) => (
+          <div key={k.key} className={`ops-card${usage && usage.totals[k.key] > 0 ? ' is-warn' : ''}`}>
+            <span className="ops-label">{k.label} errors · 60m</span>
+            <span className="ops-n">{usage ? usage.totals[k.key].toLocaleString() : '?'}</span>
+          </div>
+        ))}
       </div>
 
       <div className="ops-section">
         <h2>Riot requests · last 60 min</h2>
-        {usage.totalRequests === 0 ? (
-          <p className="ops-empty">
-            No Riot requests in the last 60 minutes. Load a profile or leaderboard
-            to generate traffic, then this fills in.
-          </p>
+        {!usage ? (
+          <p className="ops-empty">Request counters could not be read.</p>
+        ) : usage.totals.requests === 0 ? (
+          <p className="ops-empty">No Riot requests in the last 60 minutes.</p>
         ) : (
           <>
             <svg
               className="usage-chart"
               viewBox={`0 0 ${W} ${H}`}
               role="img"
-              aria-label={`Riot requests per minute over the last hour; peak ${usage.peakPerMinute} per minute, ${usage.total429} rate-limited`}
+              aria-label={`Riot requests per minute over the last hour; peak ${usage.peakPerMinute} per minute, ` +
+                ERROR_KINDS.map((k) => `${usage.totals[k.key]} ${k.label}`).join(', ')}
             >
               <line className="baseline" x1={padX} y1={y0} x2={W - padX} y2={y0} />
               {bars.map((b) => (
                 <g key={b.i}>
-                  {b.okH > 0 ? (
-                    <rect className="bar-ok" x={b.x} y={b.okY} width={b.bw} height={b.okH} rx={1} />
-                  ) : null}
-                  {b.errH > 0 ? (
-                    <rect className="bar-err" x={b.x} y={b.errY} width={b.bw} height={b.errH} rx={1} />
-                  ) : null}
+                  {b.segments.map((s) => (
+                    <rect key={s.className} className={s.className} x={b.x} y={s.y}
+                      width={slotW * 0.7} height={s.height} />
+                  ))}
                 </g>
               ))}
               <text className="axis-label" x={padX} y={H - 5} textAnchor="start">
@@ -122,24 +178,29 @@ export default async function AdminDashboardPage() {
               </text>
             </svg>
             <div className="ops-legend">
-              <span className="dot dot-ok" /> requests
-              <span className="dot dot-err" /> 429s
+              <span className="dot dot-ok" /> other requests
+              {ERROR_KINDS.map((k) => (
+                <span key={k.key}><span className={`dot dot-${k.suffix}`} /> {k.label}</span>
+              ))}
             </div>
           </>
         )}
       </div>
 
-      <div className="ops-section">
+      <div className="ops-section ops-scroll">
         <h2>By endpoint · 60m</h2>
-        {usage.byMethod.length === 0 ? (
-          <p className="ops-empty">No requests recorded yet.</p>
+        {!usage || usage.byMethod.length === 0 ? (
+          <p className="ops-empty">{usage ? 'No requests recorded yet.' : 'Request counters could not be read.'}</p>
         ) : (
           <table className="ops-table">
             <thead>
               <tr>
                 <th>Method</th>
                 <th className="num">Requests</th>
-                <th className="num">429s</th>
+                <th className="num">400</th>
+                <th className="num">Auth</th>
+                <th className="num">429</th>
+                <th className="num">5xx</th>
                 <th className="num">Last seen</th>
               </tr>
             </thead>
@@ -148,7 +209,9 @@ export default async function AdminDashboardPage() {
                 <tr key={m.method}>
                   <td className="mono">{m.method}</td>
                   <td className="num">{m.requests}</td>
-                  <td className={`num${m.errors > 0 ? ' warn' : ''}`}>{m.errors}</td>
+                  {([m.err400, m.errAuth, m.err429, m.err5xx]).map((n, i) => (
+                    <td key={i} className={`num${n > 0 ? ' warn' : ' dim'}`}>{n}</td>
+                  ))}
                   <td className="num dim">{rel(m.lastSeen)}</td>
                 </tr>
               ))}
@@ -158,61 +221,54 @@ export default async function AdminDashboardPage() {
       </div>
 
       <div className="ops-section">
-        <h2>Ingestion jobs</h2>
-        {jobs.recent.length === 0 ? (
-          <p className="ops-empty">
-            No ingestion jobs yet. The M4 pipeline — ladder crawl, match fetch,
-            normalize, rollup, cluster, tier-gen — reports here once it runs.
-          </p>
+        <h2>Stage freshness</h2>
+        {!stages ? (
+          <p className="ops-empty">Job history could not be read.</p>
         ) : (
-          <>
-            {jobs.health.length > 0 ? (
-              <div className="ops-health">
-                {jobs.health.map((h) => (
-                  <div key={h.jobType} className="ops-health-row">
-                    <span className="mono">{h.jobType}</span>
-                    <span className="dim">last success {rel(h.lastSuccess)} · limit {h.staleAfterMinutes} min</span>
-                    {h.stale ? (
-                      <span className="badge badge-stale">stale</span>
-                    ) : (
-                      <span className="badge badge-success">fresh</span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            <table className="ops-table">
-              <thead>
-                <tr>
-                  <th>Type</th>
-                  <th>Region</th>
-                  <th>Status</th>
-                  <th className="num">Items</th>
-                  <th className="num">Errors</th>
-                  <th className="num">Started</th>
-                  <th className="num">Finished</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.recent.map((j) => (
-                  <tr key={j.id}>
-                    <td className="mono">{j.jobType}</td>
-                    <td className="dim">{j.region ?? '—'}</td>
-                    <td>
-                      <span className={STATUS_BADGE[j.status] ?? 'badge badge-queued'}>
-                        {j.status}
-                      </span>
-                    </td>
-                    <td className="num">{j.itemsDone}</td>
-                    <td className={`num${j.errorCount > 0 ? ' warn' : ''}`}>{j.errorCount}</td>
-                    <td className="num dim">{rel(j.startedAt)}</td>
-                    <td className="num dim">{rel(j.finishedAt)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
+          <div className="ops-health">
+            {stages.map((s) => {
+              const status = stageStatus(s, pause, now);
+              return (
+                <div key={s.jobType} className="ops-health-row">
+                  <span className="mono">{s.jobType}</span>
+                  <span className="dim">last success {rel(s.lastSuccess)} · limit {s.staleAfterMinutes} min</span>
+                  <span className={STAGE_BADGE[status]}>{status}</span>
+                </div>
+              );
+            })}
+          </div>
         )}
+      </div>
+
+      <div className="ops-section ops-scroll">
+        <h2>Top failures · 24h</h2>
+        {!failures ? (
+          <p className="ops-empty">Job history could not be read.</p>
+        ) : failures.length === 0 ? (
+          <p className="ops-empty">No failed jobs in the last 24 hours.</p>
+        ) : (
+          <table className="ops-table">
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Reason</th>
+                <th className="num">Count</th>
+                <th className="num">Last seen</th>
+              </tr>
+            </thead>
+            <tbody>
+              {failures.map((f) => (
+                <tr key={f.key}>
+                  <td className="mono">{f.jobType ?? '—'}</td>
+                  <td className="ops-reason">{f.message}</td>
+                  <td className="num">{f.count.toLocaleString()}</td>
+                  <td className="num dim">{rel(f.lastSeen)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        <p className="ops-foot"><Link href="/admin/jobs">All jobs</Link></p>
       </div>
     </section>
   );

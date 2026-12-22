@@ -25,7 +25,7 @@ server-rendered read plane — rather than just the UI on top of someone else's 
 | **Match detail** (`/match/[region]/[matchId]`) | Full eight-player board view. |
 | **Library** (`/library`) | Browsable catalog of units, traits and items for the live set. |
 | **Planner** (`/planner`) | Build a board, see trait breakpoints resolve live. |
-| **Admin panel** (`/admin`) | Password-gated pipeline health: Riot API usage, per-endpoint breakdown, ingestion job history, archetype merge inspector. |
+| **Admin panel** (`/admin`) | Password-gated **control** as well as health: the overview lists what is wrong first, with the place to fix it. From there an admin can change crawl scope and limits, retry or discard failed jobs, move patch boundaries, pause, resume or restart the worker, and start a pass on demand. Also Riot API usage, job history and the archetype merge inspector. |
 
 ## Architecture
 
@@ -38,7 +38,8 @@ Read plane (Next.js)
     → view model → server HTML + props to client components
 
 Ingest plane (separate worker process — npm run worker)
-  BullMQ chain: ladder-crawl → match-fetch → cluster → rollup → merge → trend-tier
+  BullMQ: ladder-crawl → match-fetch, with rank-resolve on its own schedule;
+  the derived chain cluster → rollup → merge → trend-tier → elect
     → shared rate-limited Riot client, idempotent persistMatch
     → every stage wrapped in an ingestion_jobs lifecycle row
 ```
@@ -89,7 +90,33 @@ npm run worker
 
 The crawl starts narrow on purpose (apex tiers only, small per-pass caps) so a
 development key survives it. Widen it via the `CRAWL_*` variables in
-`.env` — they're all config, no code changes.
+`.env` — they're all config, no code changes, or from the admin panel below.
+
+**Upgrading an existing install:** run `npm run db:migrate` **before** restarting
+the worker. The worker reads migrations 0027–0029; without them every crawl job
+fails at its settings read.
+
+### Admin panel
+
+Sign in at `/admin` with `ADMIN_PASSWORD`. The overview lists what is wrong first,
+each problem with a link or command to fix it.
+
+| Page | What can be changed |
+|---|---|
+| `/admin/settings` | Crawl regions and ranks, per-pass limits, the re-crawl window, the waiting-queue cap, and the three schedule cadences. Each field shows whether it comes from `admin` or `.env`; **Reset** returns it to `.env`. |
+| `/admin/jobs` | Retry or discard failed jobs per queue. Clear pending match-fetch jobs (the players are released for a re-crawl). |
+| `/admin/patches` | Declare or move a patch boundary. Preview first; applying re-resolves the stored matches. |
+| `/admin` | Pause or resume the ingest and compute groups, restart the worker, run a crawl of one region, resolve ranks, or run the pipeline from a stage. |
+
+- **Admin settings beat `.env`.** A saved value overrides the env variable of the
+  same name, and jobs read it when they start, so a save takes effect without a
+  restart. Nothing in `.env` needs to be deleted.
+- **The panel cannot start a stopped worker.** It can only ask a running one to
+  restart. If none is online it says so; start one with `npm run worker` on its host.
+- **Dev API keys must still be replaced in `.env`.** The panel does not hold or
+  rotate `RIOT_API_KEY`. When a development key expires, put the new one in `.env`,
+  restart the worker from the panel (or on its host), and restart the production
+  web process (`next start`), which also calls Riot.
 
 ### Scripts
 

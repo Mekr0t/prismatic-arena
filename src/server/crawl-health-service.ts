@@ -1,10 +1,15 @@
 import { query } from '@/lib/db';
-import { CRAWL } from '@/config/crawl';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 import { superRegionForRegionCode, regionCodesFor } from '@/config/regions';
 import { inScopeBuckets } from '@/config/rank-buckets';
-import { makeQueue, QUEUE } from '@/server/queue/queues';
+import { Queue, type RedisOptions } from 'bullmq';
+import { queueStates } from '@/server/jobs-service';
+import { groupPauseState } from '@/server/worker-control';
+import { staleLimits } from './queue/worker-health';
+import { bullConnection } from '@/server/queue/connection';
+import { QUEUE } from '@/server/queue/queues';
 import { workerSet } from './queue/crawl-window';
+import { getCrawlSettings } from './crawl-settings';
 
 // crawl-health-service.ts — read model for the admin crawl-health panel.
 //
@@ -25,6 +30,9 @@ import { workerSet } from './queue/crawl-window';
 // are eligible), FLOW (what is actually landing, by bucket and platform), and
 // CONSISTENCY (do the derived tables and the read path still agree). Each of
 // those is a question the job list cannot answer.
+
+/** How long the by-bucket breakdown may take once Redis has already answered. */
+const BUCKET_TIMEOUT_MS = 2_000;
 
 /** Ingest window for the flow figures. Long enough to survive a quiet minute. */
 const FLOW_MINUTES = 60;
@@ -75,79 +83,152 @@ export interface CrawlHealth {
   apexDrainable: number;
   /** When the next locked-out apex account becomes eligible again, ISO. */
   nextDrainable: string | null;
+  /** `waiting` includes prioritized and paused jobs: all of it is queued work. */
   queues: QueueDepth[];
+  /** Why the queues could not be read, or null. */
+  queuesError: string | null;
   waitingByBucket: { bucket: string; jobs: number }[];
   flowMinutes: number;
   byBucket: BucketFlow[];
   byPlatform: PlatformFlow[];
   boardsPerHour: number;
   tierCoverage: { boards: number; withTier: number; missingPlayers: number };
-  scopeChecks: ScopeCheck[];
   /** Last successful ladder-crawl pass, ISO — the direct measure of whether the
    *  producer is producing. */
   lastCrawlSuccess: string | null;
   /** Minutes since that success, or null if there has never been one. */
   crawlStaleMinutes: number | null;
+  /** The same ladder-crawl limit the overview judges by. */
+  crawlLimitMinutes: number;
+  /** False when the queues cannot be read: an unknown pause hides nothing. */
+  ingestPaused: boolean;
 }
 
-const envInt = (key: string, fallback: number): number => {
-  const n = Number(process.env[key]);
-  return Number.isFinite(n) ? n : fallback;
-};
+/** Which rank buckets the queued match-fetch work belongs to. */
+async function readWaitingBuckets(): Promise<{ bucket: string; jobs: number }[]> {
+  // Fails fast rather than retrying forever like the workers' connection does;
+  // it is only opened after queueStates() has just reached Redis.
+  const queue = new Queue(QUEUE.matchFetch, {
+    connection: { ...(bullConnection as RedisOptions), maxRetriesPerRequest: 1, retryStrategy: () => null },
+  });
+  queue.on('error', () => {}); // the awaited command reports the failure
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const jobs = await Promise.race([
+      queue.getJobs(['waiting', 'prioritized', 'paused'], 0, 999),
+      new Promise<never>((_, reject) => { timer = setTimeout(reject, BUCKET_TIMEOUT_MS); }),
+    ]);
+    const tally = new Map<string, number>();
+    for (const j of jobs.filter(Boolean)) {
+      const bucket = (j.data as { bucket?: string })?.bucket ?? '(none)';
+      tally.set(bucket, (tally.get(bucket) ?? 0) + 1);
+    }
+    return [...tally.entries()]
+      .map(([bucket, jobs]) => ({ bucket, jobs }))
+      .sort((a, b) => b.jobs - a.jobs);
+  } catch {
+    return []; // the depths above are still worth showing
+  } finally {
+    clearTimeout(timer);
+    void queue.close().catch(() => {});
+  }
+}
 
-/** Queue depths, and the buckets of the work actually waiting. Opens one
- *  short-lived BullMQ connection per queue and closes it — this page is
- *  admin-only and force-dynamic, so a per-request connection is acceptable
- *  where a long-lived one in the read plane would not be. */
-async function readQueues(): Promise<{ queues: QueueDepth[]; waitingByBucket: { bucket: string; jobs: number }[] }> {
-  const queues: QueueDepth[] = [];
-  let waitingByBucket: { bucket: string; jobs: number }[] = [];
+/** Queue depths, and the buckets of the work actually waiting. */
+async function readQueues(): Promise<
+  Pick<CrawlHealth, 'queues' | 'queuesError' | 'waitingByBucket' | 'ingestPaused'>
+> {
+  const states = await queueStates();
+  if (!states.available) {
+    return { queues: [], queuesError: states.reason, waitingByBucket: [], ingestPaused: false };
+  }
+  const ingestPaused = groupPauseState(states.queues).ingest;
+  const queues = states.queues.map((q) => ({
+    name: q.name,
+    waiting: q.waiting + q.prioritized + q.paused,
+    active: q.active,
+    delayed: q.delayed,
+    failed: q.failed,
+  }));
+  // The bucket mix of the WAITING work is what says whether the rank gate is
+  // being honoured: a queue full of iron_gold under an apex-only scope is a
+  // backlog from before the scope changed, not new work.
+  const pending = queues.find((q) => q.name === QUEUE.matchFetch)?.waiting ?? 0;
+  return {
+    queues,
+    queuesError: null,
+    waitingByBucket: pending > 0 ? await readWaitingBuckets() : [],
+    ingestPaused,
+  };
+}
 
-  for (const name of Object.values(QUEUE)) {
-    const q = makeQueue(name);
-    try {
-      const c = await q.getJobCounts('waiting', 'active', 'delayed', 'failed');
-      queues.push({
-        name,
-        waiting: c.waiting ?? 0,
-        active: c.active ?? 0,
-        delayed: c.delayed ?? 0,
-        failed: c.failed ?? 0,
-      });
-      if (name === QUEUE.matchFetch && (c.waiting ?? 0) > 0) {
-        // The bucket mix of the WAITING work is what says whether the rank gate
-        // is being honoured: a queue full of iron_gold under an apex-only scope
-        // is a backlog from before the scope changed, not new work.
-        const jobs = await q.getJobs(['waiting'], 0, 999);
-        const tally = new Map<string, number>();
-        for (const j of jobs) {
-          const bucket = (j.data as { bucket?: string })?.bucket ?? '(none)';
-          tally.set(bucket, (tally.get(bucket) ?? 0) + 1);
-        }
-        waitingByBucket = [...tally.entries()]
-          .map(([bucket, jobs]) => ({ bucket, jobs }))
-          .sort((a, b) => b.jobs - a.jobs);
-      }
-    } finally {
-      await q.close();
+/**
+ * Whether the read path can see what comp_stats claims. Separate from
+ * getCrawlHealth() because it scans every clustered board (~1.3M rows), far too
+ * much to repeat on each auto-refresh.
+ */
+export async function checkConsistency(): Promise<ScopeCheck[]> {
+  const [statScopes, rawScopes] = await Promise.all([
+    // Side A: what the derived tables claim.
+    query<{ patch_id: number; region: string; rank_bucket: string; boards: number }>(
+      `SELECT patch_id, region, rank_bucket, SUM(n)::int AS boards
+         FROM comp_stats GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 8`,
+    ),
+    // Side B: raw boards, grouped by PLATFORM so the fold to a super-region
+    // happens in TS through the same helper the read path uses. One pass,
+    // rather than a count per scope.
+    query<{ patch_id: number; region: string; rank_bucket: string; boards: number }>(
+      `SELECT m.patch_id, m.region, mp.rank_bucket, COUNT(*)::int AS boards
+         FROM match_participants mp
+         JOIN matches m ON m.match_id = mp.match_id
+        WHERE mp.comp_id IS NOT NULL AND m.patch_id IS NOT NULL AND m.queue_id = $1
+        GROUP BY 1,2,3`,
+      [RANKED_TFT_QUEUE_ID],
+    ),
+  ]);
+
+  // Fold raw platform rows into the region the read path would ask for, then
+  // compare. A scope where comp_stats has boards and the read path finds none is
+  // exactly the "no board data" failure: the tier list renders and every board
+  // under it is empty.
+  const rawByScope = new Map<string, number>();
+  for (const r of rawScopes) {
+    for (const key of [`${r.patch_id}|${r.region}|${r.rank_bucket}`,
+                       `${r.patch_id}|${superRegionForRegionCode(r.region) ?? r.region}|${r.rank_bucket}`]) {
+      rawByScope.set(key, (rawByScope.get(key) ?? 0) + r.boards);
     }
   }
-  return { queues, waitingByBucket };
+  return statScopes.map((s) => {
+    // Sum the codes the read path expands to, exactly as it would.
+    const readBoards = regionCodesFor(s.region).reduce(
+      (acc, code) => acc + (rawByScope.get(`${s.patch_id}|${code}|${s.rank_bucket}`) ?? 0),
+      0,
+    );
+    return {
+      patchId: s.patch_id,
+      region: s.region,
+      rankBucket: s.rank_bucket,
+      statBoards: s.boards,
+      readBoards,
+      ok: readBoards > 0,
+    };
+  });
 }
 
 export async function getCrawlHealth(): Promise<CrawlHealth> {
-  const recrawlHours = envInt('CRAWL_RECRAWL_HOURS', 12);
-  const scopeUpper = CRAWL.tiers.map((t) => t.toUpperCase());
-  const buckets = inScopeBuckets(CRAWL.tiers);
+  const settings = await getCrawlSettings();
+  const { tiers, platforms, recrawlHours } = settings;
+  const scopeUpper = tiers.map((t) => t.toUpperCase());
+  const buckets = inScopeBuckets(tiers);
 
-  // CRAWL_TIERS carries two tokens that are NOT tier names — `all` (no gate) and
+  // The rank scope carries two tokens that are NOT tier names — `all` (no gate) and
   // `unranked` (candidates with no resolved tier). Matching the raw list against
   // `accounts.tier` therefore reports ZERO seeds under an open scope, because no
   // account has a tier called "ALL", and the panel then claims the crawl has
   // nothing to drain while it is visibly draining. The predicate here has to
   // mirror tierInScope, not the literal list.
-  const openScope = CRAWL.tiers.some((t) => t.toLowerCase() === 'all');
-  const unrankedInScope = openScope || CRAWL.tiers.some((t) => t.toLowerCase() === 'unranked');
+  const openScope = tiers.some((t) => t.toLowerCase() === 'all');
+  const unrankedInScope = openScope || tiers.some((t) => t.toLowerCase() === 'unranked');
   // An unresolved tier is a real state, not a missing value: under an open scope
   // those accounts are crawled and their boards bucket as 'unknown'.
   //
@@ -168,10 +249,10 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
 
   const set = workerSet();
   if (set !== undefined) {
-    seedParams.push(set, CRAWL.platforms);
+    seedParams.push(set, platforms);
     seedWhere += ` AND crawl_set = $${seedParams.length - 1} AND crawl_platform = ANY($${seedParams.length}::text[])`;
   }
-  const [apexRows, nextRow, flowBuckets, flowPlatforms, coverage, statScopes, rawScopes, queueInfo, crawlRow] =
+  const [apexRows, nextRow, flowBuckets, flowPlatforms, coverage, queueInfo, crawlRow] =
     await Promise.all([
       // SUPPLY. Only the tiers the crawl is configured for — an apex-only scope
       // that lists Gold accounts is answering the wrong question.
@@ -223,22 +304,6 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
           WHERE m.queue_id = $1 AND m.player_count = 8`,
         [RANKED_TFT_QUEUE_ID],
       ),
-      // CONSISTENCY, side A: what the derived tables claim.
-      query<{ patch_id: number; region: string; rank_bucket: string; boards: number }>(
-        `SELECT patch_id, region, rank_bucket, SUM(n)::int AS boards
-           FROM comp_stats GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 8`,
-      ),
-      // CONSISTENCY, side B: raw boards, grouped by PLATFORM so the fold to a
-      // super-region happens in TS through the same helper the read path uses.
-      // One pass, rather than a count per scope.
-      query<{ patch_id: number; region: string; rank_bucket: string; boards: number }>(
-        `SELECT m.patch_id, m.region, mp.rank_bucket, COUNT(*)::int AS boards
-           FROM match_participants mp
-           JOIN matches m ON m.match_id = mp.match_id
-          WHERE mp.comp_id IS NOT NULL AND m.patch_id IS NOT NULL AND m.queue_id = $1
-          GROUP BY 1,2,3`,
-        [RANKED_TFT_QUEUE_ID],
-      ),
       readQueues(),
       // The PRODUCER's own heartbeat. An earlier version inferred "the crawl has
       // stopped" from drainable-seeds-plus-an-empty-queue, which reads correctly
@@ -249,44 +314,22 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
       // directly instead.
       query<{ last: string | null }>(
         `SELECT MAX(finished_at)::text AS last
-           FROM ingestion_jobs WHERE job_type = 'ladder-crawl' AND status = 'success'`,
+           FROM ingestion_jobs
+          WHERE job_type = 'ladder-crawl' AND status = 'success'
+            -- A job for a region no longer in scope exits early and still
+            -- "succeeds"; it produced nothing.
+            AND (region IS NULL OR region = ANY($1::text[]))`,
+        [platforms],
       ),
     ]);
-
-  // Fold raw platform rows into the region the read path would ask for, then
-  // compare. A scope where comp_stats has boards and the read path finds none is
-  // exactly the "no board data" failure: the tier list renders and every board
-  // under it is empty.
-  const rawByScope = new Map<string, number>();
-  for (const r of rawScopes) {
-    for (const key of [`${r.patch_id}|${r.region}|${r.rank_bucket}`,
-                       `${r.patch_id}|${superRegionForRegionCode(r.region) ?? r.region}|${r.rank_bucket}`]) {
-      rawByScope.set(key, (rawByScope.get(key) ?? 0) + r.boards);
-    }
-  }
-  const scopeChecks: ScopeCheck[] = statScopes.map((s) => {
-    // Sum the codes the read path expands to, exactly as it would.
-    const readBoards = regionCodesFor(s.region).reduce(
-      (acc, code) => acc + (rawByScope.get(`${s.patch_id}|${code}|${s.rank_bucket}`) ?? 0),
-      0,
-    );
-    return {
-      patchId: s.patch_id,
-      region: s.region,
-      rankBucket: s.rank_bucket,
-      statBoards: s.boards,
-      readBoards,
-      ok: readBoards > 0,
-    };
-  });
 
   const apex = apexRows.map((r) => ({ tier: r.tier, accounts: r.accounts, drainable: r.drainable }));
   const byBucketBoards = flowBuckets.reduce((a, b) => a + b.boards, 0);
 
   return {
     scope: {
-      tiers: CRAWL.tiers,
-      platforms: CRAWL.platforms,
+      tiers,
+      platforms,
       recrawlHours,
       buckets: buckets ? [...buckets] : null,
       open: openScope,
@@ -296,6 +339,7 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
     apexDrainable: apex.reduce((a, r) => a + r.drainable, 0),
     nextDrainable: nextRow[0]?.next ?? null,
     queues: queueInfo.queues,
+    queuesError: queueInfo.queuesError,
     waitingByBucket: queueInfo.waitingByBucket,
     flowMinutes: FLOW_MINUTES,
     byBucket: flowBuckets.map((r) => ({ bucket: r.bucket, boards: r.boards, newest: r.newest })),
@@ -307,10 +351,11 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
     boardsPerHour: Math.round((byBucketBoards / FLOW_MINUTES) * 60),
     tierCoverage: { boards: coverage[0]?.boards ?? 0, withTier: coverage[0]?.with_tier ?? 0,
       missingPlayers: coverage[0]?.missing_players ?? 0 },
-    scopeChecks,
     lastCrawlSuccess: crawlRow[0]?.last ?? null,
     crawlStaleMinutes: crawlRow[0]?.last
       ? Math.round((Date.now() - new Date(crawlRow[0].last).getTime()) / 60000)
       : null,
+    crawlLimitMinutes: staleLimits(settings)['ladder-crawl'],
+    ingestPaused: queueInfo.ingestPaused,
   };
 }

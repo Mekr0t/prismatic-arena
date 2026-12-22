@@ -36,6 +36,11 @@ const NEXT: Partial<Record<QueueName, QueueName>> = {
 /** The stage the scheduler kicks; everything downstream follows from it. */
 export const CHAIN_HEAD: QueueName = QUEUE.cluster;
 
+/** Every stage of the derived-stats pipeline, head first. */
+export const CHAIN_STAGES: readonly QueueName[] = [
+  CHAIN_HEAD, QUEUE.rollup, QUEUE.merge, QUEUE.trendTier, QUEUE.elect,
+];
+
 /** Set PIPELINE_CHAIN=false to debug one stage without dragging the rest along. */
 export const CHAIN_ENABLED = process.env.PIPELINE_CHAIN !== 'false';
 
@@ -55,6 +60,17 @@ function queueFor(name: QueueName): Queue {
     queues.set(name, q);
   }
   return q;
+}
+
+/** Shared with the admin's manual stage run, so it dedupes against the chain. */
+export function chainJobOptions(stage: QueueName) {
+  return {
+    jobId: `chain-${stage}`,
+    removeOnComplete: true,
+    removeOnFail: true,
+    attempts: CHAIN_ATTEMPTS,
+    backoff: { type: 'exponential', delay: 5_000 },
+  };
 }
 
 /**
@@ -88,17 +104,7 @@ export async function advanceChain(from: QueueName, setNumber?: number): Promise
   if (!CHAIN_ENABLED) return;
   const next = NEXT[from];
   if (!next) return;
-  await queueFor(next).add(
-    next,
-    { setNumber },
-    {
-      jobId: `chain-${next}`,
-      removeOnComplete: true,
-      removeOnFail: true,
-      attempts: CHAIN_ATTEMPTS,
-      backoff: { type: 'exponential', delay: 5_000 },
-    },
-  );
+  await queueFor(next).add(next, { setNumber }, chainJobOptions(next));
   console.log(`[chain] ${from} → ${next}${setNumber ? ` (set ${setNumber})` : ''}`);
 }
 
@@ -124,10 +130,16 @@ export async function downstreamBusy(): Promise<boolean> {
   // always active when this is called, and its concurrency of 1 already makes
   // cluster-on-cluster impossible. What has to be excluded is a head starting
   // while a LATER stage of the previous pass is still working.
-  const stages: QueueName[] = [QUEUE.rollup, QUEUE.merge, QUEUE.trendTier, QUEUE.elect];
-  const counts = await Promise.all(stages.map(name =>
-    queueFor(name).getJobCounts('active', 'waiting', 'delayed')));
-  return counts.some(c => (c.active ?? 0) + (c.waiting ?? 0) + (c.delayed ?? 0) > 0);
+  const counts = await Promise.all(CHAIN_STAGES.slice(1).map(name =>
+    // A paused queue keeps its pending jobs under 'paused', not 'waiting'.
+    queueFor(name).getJobCounts('active', 'waiting', 'paused', 'prioritized', 'delayed')));
+  return counts.some(c => Object.values(c).some(n => n > 0));
+}
+
+/** A pause on any stage stops a pass there, so it counts for the whole pipeline. */
+export async function anyStagePaused(): Promise<boolean> {
+  const paused = await Promise.all(CHAIN_STAGES.map(name => queueFor(name).isPaused()));
+  return paused.some(Boolean);
 }
 
 /** Close the producer connections (worker shutdown). */

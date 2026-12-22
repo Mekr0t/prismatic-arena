@@ -16,6 +16,7 @@ test('resolves ranked TFT on the match platform without crawling the account', a
   const rows = [candidate, { ...candidate, puuid: 'unranked' }];
   const writes: unknown[][] = [];
   t.mock.method(pool, 'query', async (sql: string, values: unknown[]) => {
+    if (sql.includes('crawl_settings')) return { rows: [] };
     if (sql.includes('LIMIT 25')) return { rows };
     writes.push(values);
     return { rows: [{ n: values[2] ? 8 : 0 }] };
@@ -37,8 +38,20 @@ test('resolves ranked TFT on the match platform without crawling the account', a
 });
 
 test('rate limit aborts the pass without saving a negative rank result', async t => {
-  const db = t.mock.method(pool, 'query', async () => ({ rows: [candidate] }));
+  const db = t.mock.method(pool, 'query', async (sql: string) =>
+    ({ rows: sql.includes('crawl_settings') ? [] : [candidate] }));
   t.mock.method(riot.league, 'byPuuid', async () => { throw new RiotApiError(429, 'limited'); });
   await assert.rejects(runRankResolve({ setItems: () => {} }), /limited/);
-  assert.equal(db.mock.callCount(), 1);
+  assert.equal(db.mock.calls.filter(c => !String(c.arguments[0]).includes('crawl_settings')).length, 1);
+});
+
+test('looks for players only on the platforms saved in the panel', async t => {
+  let platforms: unknown;
+  t.mock.method(pool, 'query', async (sql: string, values: unknown[]) => {
+    if (sql.includes('crawl_settings')) return { rows: [{ key: 'platforms', value: ['kr'] }] };
+    platforms = values[2];
+    return { rows: [] };
+  });
+  await runRankResolve({ setItems: () => {} });
+  assert.deepEqual(platforms, ['kr']);
 });

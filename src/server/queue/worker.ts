@@ -1,11 +1,14 @@
 import './env'; // MUST be first — loads .env AND validates it (see that file)
 import { Worker } from 'bullmq';
 import { redis } from '@/lib/redis';
-import { HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, type Heartbeat } from './worker-health';
+import {
+  HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, RESTART_EXIT_CODE, RESTART_KEY,
+  RESTARTING_KEY, RESTARTING_TTL_SECONDS, keepRestartMarker, type Heartbeat,
+} from './worker-health';
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
 import { withJobTracking, reconcileStuckJobs } from './job-tracking';
-import { CRAWL } from '@/config/crawl';
+import { getCrawlSettings } from '@/server/crawl-settings';
 import { workerSet } from './crawl-window';
 import { runLadderCrawl, releaseCrawlCandidate, type LadderCrawlJob } from './stages/ladder-crawl';
 import { runMatchFetch, MatchFetchError, type MatchFetchJob } from './stages/match-fetch';
@@ -31,7 +34,7 @@ import { advanceChain, downstreamBusy, closeChain, CHAIN_ENABLED } from './chain
 //
 // Run modes (all keep the process up as consumers):
 //   plain                idle consumer (drains whatever is enqueued)
-//   RUN_CRAWL=1          one ladder-crawl pass        (CRAWL.platform)
+//   RUN_CRAWL=1          one ladder-crawl pass        (every platform in scope)
 //   RUN_CLUSTER=1        one cluster sweep            (optional CLUSTER_SET)
 //   RUN_ROLLUP=1         one rollup pass
 //   RUN_TREND_TIER=1     one trend-tier pass
@@ -238,20 +241,16 @@ reconcileStuckJobs(STUCK_JOB_MINUTES)
   })
   .catch((e) => console.error('[worker] stuck-job reconcile failed:', e));
 
-// Make the match-fetch queue agree with CRAWL_TIERS. Boot is the right moment
-// because it is when an env change takes effect — the rank gate only governs
-// what gets enqueued, so without this a narrowed scope leaves the old wide-scope
+// Make the match-fetch queue agree with the crawl scope. Boot is when an env
+// change takes effect (a change in the panel reconciles itself) — the rank gate
+// only governs what gets enqueued, so without this a narrowed scope leaves the old wide-scope
 // backlog to drain first, ahead of the work you actually asked for. Same
 // contract as the reconcile above: advisory, bounded, fire-and-forget.
 reconcileCrawlScope()
   .then((r) => {
-    if (r.inScopeBuckets === null) {
-      console.log('[worker] crawl scope is "all" — no queue reconciliation needed');
-      return;
-    }
     if (r.droppedWaiting || r.droppedFailed || r.retriedFailed) {
       console.log(
-        `[worker] crawl scope [${r.inScopeBuckets.join(', ')}] — dropped ${r.droppedWaiting} queued ` +
+        `[worker] crawl scope [${r.inScopeBuckets?.join(', ') ?? 'all'}] — dropped ${r.droppedWaiting} queued ` +
           `and ${r.droppedFailed} failed out-of-scope match-fetch job(s), re-offered ${r.retriedFailed} in-scope failure(s)`,
       );
     }
@@ -281,13 +280,16 @@ if (process.env.RUN_CRAWL === '1') {
   const q = makeQueue(QUEUE.ladderCrawl);
   // One pass per configured platform. The jobId carries the platform, or the
   // second add() would collide with the first and silently crawl only one.
-  Promise.all(
-    CRAWL.platforms.map((platform) =>
-      q.add('crawl', { platform } satisfies LadderCrawlJob, bootOptions('boot-crawl-' + platform)),
-    ),
-  )
-    .then(() => q.close())
-    .then(() => console.log(`[worker] enqueued a ladder-crawl pass for ${CRAWL.platforms.join(', ')}`))
+  getCrawlSettings()
+    .then(async ({ platforms }) => {
+      await Promise.all(
+        platforms.map((platform) =>
+          q.add('crawl', { platform } satisfies LadderCrawlJob, bootOptions('boot-crawl-' + platform)),
+        ),
+      );
+      await q.close();
+      console.log(`[worker] enqueued a ladder-crawl pass for ${platforms.join(', ')}`);
+    })
     .catch((e) => console.error('[worker] crawl enqueue failed:', e));
 }
 
@@ -367,6 +369,8 @@ const consumers = [ladderWorker, matchWorker, rankWorker, clusterWorker, rollupW
 let stopping = false;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 let lastBeat = '';
+let restartMarkerCleared = false;
+const markRestarting = () => redis.set(RESTARTING_KEY, '1', 'EX', RESTARTING_TTL_SECONDS);
 function pulse() {
   if (stopping || redis.status !== 'ready' || !consumers.every(w => w.isRunning())) return;
   lastBeat = JSON.stringify({
@@ -375,6 +379,26 @@ function pulse() {
   } satisfies Heartbeat);
   void redis.set(HEARTBEAT_KEY, lastBeat, 'EX', OFFLINE_SECONDS)
     .catch(err => console.error('[worker] heartbeat failed', err.message));
+  // Once only: a later beat of a worker that is about to restart must not erase
+  // the marker it has just set.
+  if (!restartMarkerCleared) {
+    void redis.del(RESTARTING_KEY)
+      .then(() => { restartMarkerCleared = true; })
+      .catch(err => console.error('[worker] clearing the restart marker failed', err.message));
+  }
+  // Unsupervised, an exit would be permanent, so the request is left to expire.
+  if (process.env.WORKER_RESTARTS === undefined) return;
+  void redis.getdel(RESTART_KEY)
+    .then(async command => {
+      // A signal that arrived meanwhile is a normal shutdown: no marker.
+      if (command === null || stopping) return;
+      console.log('[worker] restart requested from admin — finishing running jobs first');
+      // Before shutdown() drops the heartbeat. A failure only costs the label.
+      await markRestarting()
+        .catch(err => console.error('[worker] setting the restart marker failed', err.message));
+      return shutdown(RESTART_EXIT_CODE);
+    })
+    .catch(err => console.error('[worker] restart check failed', err.message));
 }
 void Promise.all(consumers.map(w => w.waitUntilReady())).then(() => {
   if (stopping) return;
@@ -385,7 +409,7 @@ void Promise.all(consumers.map(w => w.waitUntilReady())).then(() => {
   process.exit(1);
 });
 
-async function shutdown(): Promise<void> {
+async function shutdown(exitCode = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   clearInterval(heartbeat);
@@ -393,14 +417,22 @@ async function shutdown(): Promise<void> {
     await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0",
       1, HEARTBEAT_KEY, lastBeat).catch(() => undefined);
   }
-  await Promise.all(consumers.map(w => w.close()));
+  // Only a requested restart keeps the marker alive through the drain. Stopped
+  // even when the drain throws, so that the marker then expires.
+  const stopMarker = exitCode === RESTART_EXIT_CODE ? keepRestartMarker(markRestarting) : undefined;
+  try {
+    await Promise.all(consumers.map(w => w.close()));
+  } finally {
+    stopMarker?.();
+  }
   await closeChain();
-  process.exit(0);
+  process.exit(exitCode);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Wrapped: a signal listener is called with the signal name, not an exit code.
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
 process.on('message', msg => { if (msg === 'shutdown') void shutdown(); });
-process.on('disconnect', shutdown);
+process.on('disconnect', () => void shutdown());
 
 console.log(
   '[worker] up — ladder-crawl + match-fetch + rank-resolve + cluster + rollup + merge + trend-tier + elect workers running' +

@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { pool } from '@/lib/db';
-import { getCrawlHealth } from '@/server/crawl-health-service';
+import { checkConsistency, getCrawlHealth } from '@/server/crawl-health-service';
 
 // _health-check.ts — runs the admin crawl-health read model from the CLI.
 //
@@ -22,13 +22,15 @@ async function main() {
   console.table(h.byBucket);
   console.table(h.byPlatform);
   console.log('tier coverage:', JSON.stringify(h.tierCoverage));
-  console.log('\nscope checks:');
-  console.table(h.scopeChecks);
+  const t1 = Date.now();
+  const scopeChecks = await checkConsistency();
+  console.log(`\nscope checks (${Date.now() - t1}ms):`);
+  console.table(scopeChecks);
 
   // The one condition worth failing on: comp_stats claims boards for a scope the
   // read path cannot see. That renders a full tier list over empty boards, and
   // it is invisible from the tier list itself.
-  const broken = h.scopeChecks.filter((s) => !s.ok);
+  const broken = scopeChecks.filter((s) => !s.ok);
   if (broken.length > 0) {
     console.error(
       `\nPROBLEM: ${broken.length} scope(s) have comp_stats boards the read path cannot see — ` +
