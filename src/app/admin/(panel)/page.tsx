@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import {
-  detectProblems, loadProblemInput, stageStatus, type Severity,
+  detectProblems, loadProblemInput, stageStatus, STORED_LOOKBACK_DAYS, type Severity,
 } from '@/server/admin-problems';
 import type { UsageCounts } from '@/server/ops-service';
 import { HEARTBEAT_SECONDS, OFFLINE_SECONDS } from '@/server/queue/worker-health';
@@ -34,6 +34,13 @@ const STAGE_BADGE = {
   fresh: 'badge badge-success',
   stale: 'badge badge-stale',
   paused: 'badge badge-queued',
+} as const;
+
+const WORKER_BADGE = {
+  Online: 'badge badge-success',
+  Restarting: 'badge badge-stale',
+  Offline: 'badge badge-failed',
+  Unknown: 'badge badge-stale',
 } as const;
 
 /** Error kinds in stacking order, bottom first. */
@@ -99,8 +106,7 @@ export default async function AdminDashboardPage() {
 
       <div className="ops-health-row">
         <strong>Worker</strong>
-        <span className={worker.status === 'Online' ? 'badge badge-success' :
-          worker.status === 'Offline' ? 'badge badge-failed' : 'badge badge-stale'}>{worker.status}</span>
+        <span className={WORKER_BADGE[worker.status]}>{worker.status}</span>
         {worker.status === 'Online' ? <>
           <span className="dim">Heartbeat {rel(new Date(worker.beat.at).toISOString())}</span>
           <span className="mono">PID {worker.beat.pid}</span>
@@ -108,7 +114,9 @@ export default async function AdminDashboardPage() {
             'Restarts this session · ' + worker.beat.restarts}</span>
         </> : <span className="dim">{worker.status === 'Offline'
           ? 'No heartbeat in the last ' + OFFLINE_SECONDS + ' seconds'
-          : 'Cannot verify heartbeat in Redis'}</span>}
+          : worker.status === 'Restarting'
+            ? 'Finishing running jobs before the new worker starts'
+            : 'Cannot verify heartbeat in Redis'}</span>}
       </div>
 
       <div id="worker-controls">
@@ -118,7 +126,9 @@ export default async function AdminDashboardPage() {
       <div className="ops-grid">
         <div className="ops-card">
           <span className="ops-label">Last match stored</span>
-          <span className="ops-n">{ingest ? rel(ingest.lastStoredAt) : '?'}</span>
+          {ingest?.hasMatches && !ingest.lastStoredAt
+            ? <span>None in the last {STORED_LOOKBACK_DAYS} days</span>
+            : <span className="ops-n">{ingest ? rel(ingest.lastStoredAt) : '?'}</span>}
         </div>
         <div className="ops-card">
           <span className="ops-label">Matches stored · 60m</span>
@@ -231,28 +241,28 @@ export default async function AdminDashboardPage() {
       </div>
 
       <div className="ops-section ops-scroll">
-        <h2>Recent failures</h2>
+        <h2>Top failures · 24h</h2>
         {!failures ? (
           <p className="ops-empty">Job history could not be read.</p>
         ) : failures.length === 0 ? (
-          <p className="ops-empty">No failed jobs on record.</p>
+          <p className="ops-empty">No failed jobs in the last 24 hours.</p>
         ) : (
           <table className="ops-table">
             <thead>
               <tr>
                 <th>Type</th>
-                <th>Region</th>
                 <th>Reason</th>
-                <th className="num">When</th>
+                <th className="num">Count</th>
+                <th className="num">Last seen</th>
               </tr>
             </thead>
             <tbody>
               {failures.map((f) => (
-                <tr key={f.id}>
-                  <td className="mono">{f.jobType}</td>
-                  <td className="dim">{f.region ?? '—'}</td>
-                  <td className="ops-reason">{f.error ?? 'No reason recorded'}</td>
-                  <td className="num dim">{rel(f.at)}</td>
+                <tr key={f.key}>
+                  <td className="mono">{f.jobType ?? '—'}</td>
+                  <td className="ops-reason">{f.message}</td>
+                  <td className="num">{f.count.toLocaleString()}</td>
+                  <td className="num dim">{rel(f.lastSeen)}</td>
                 </tr>
               ))}
             </tbody>

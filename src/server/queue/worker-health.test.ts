@@ -13,11 +13,17 @@ test('job limits follow scheduler intervals and allow time for downstream stages
 
 test('heartbeat distinguishes a live process, stale data and unreadable Redis', async () => {
   const beat = { pid: 123, at: Date.now(), restarts: 2 };
-  assert.deepEqual(await workerHealth(async () => JSON.stringify(beat)), { status: 'Online', beat });
+  const status = async (raw: string | null, marker: string | null = null) =>
+    (await workerHealth(async () => [raw, marker])).status;
+  assert.deepEqual(await workerHealth(async () => [JSON.stringify(beat), null]), { status: 'Online', beat });
+  // A live heartbeat outranks a marker that was not cleared yet.
+  assert.equal(await status(JSON.stringify(beat), '1'), 'Online');
   beat.at -= OFFLINE_SECONDS * 1000;
-  assert.equal((await workerHealth(async () => JSON.stringify(beat))).status, 'Offline');
-  assert.equal((await workerHealth(async () => null)).status, 'Offline');
-  assert.equal((await workerHealth(async () => 'bad')).status, 'Unknown');
+  assert.equal(await status(JSON.stringify(beat)), 'Offline');
+  assert.equal(await status(JSON.stringify(beat), '1'), 'Restarting');
+  assert.equal(await status(null), 'Offline');
+  assert.equal(await status(null, '1'), 'Restarting');
+  assert.equal(await status('bad'), 'Unknown');
   assert.equal((await workerHealth(async () => { throw Error('unavailable'); })).status, 'Unknown');
   assert.equal((await workerHealth(() => new Promise(() => {}), 5)).status, 'Unknown');
 });

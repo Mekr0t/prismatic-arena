@@ -40,6 +40,9 @@
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 8px;
+  /* The site is dark only; without this the native date and number icons are
+     drawn dark on dark. */
+  color-scheme: dark;
 }
 .act-checks { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; }
 .act-checks label { display: inline-flex; align-items: center; gap: 6px; }
@@ -58,3 +61,32 @@ fieldset.act-field { margin: 0; padding: 0; border: 0; min-width: 0; }
 .ops-notice.is-warn { border-left-color: #f2c14e; }
 .ops-notice.is-ok { border-left-color: #46c0a0; }
 .ops-scroll { overflow-x: auto; }
+
+/* Messages sit directly above rows of buttons. */
+.ops-section > .ops-notice,
+.ops-section > .admin-muted,
+.ops-section > .act-help { margin: 0 0 12px; }
+.ops-section > .act-help:empty { display: none; }
+.ops-section > .act-form + .ops-notice,
+.patch-apply { margin-top: 12px; }
+
+.settings-groups { gap: 24px; }
+
+/* "Run now": one action per cell, its field and button on one line. The width
+   cap keeps the four cells two by two instead of three and a stray one. */
+.run-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px 24px;
+  max-width: 680px;
+}
+.run-cell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-content: start;
+  align-items: center;
+  gap: 6px 8px;
+}
+.run-cell .act-field { flex-direction: row; align-items: center; gap: 8px; min-width: 0; }
+.run-cell .act-input { flex: 1; min-width: 0; }
+.run-cell .act-msg { grid-column: 1 / -1; }

@@ -64,7 +64,7 @@ export default async function SettingsPage() {
   return (
     <section className="ops">
       <div className="ops-head">
-        <h1>Crawl settings</h1>
+        <h1>Crawler settings</h1>
       </div>
 
       <p className="ops-notice">
@@ -72,65 +72,67 @@ export default async function SettingsPage() {
         restarting the worker. A field saved equal to its default follows <code>.env</code> again.
       </p>
 
-      <ActionForm action={saveSettingsAction} submitLabel="Save settings" tone="primary">
-        <div className="act-form" key={snapshot}>
-          <fieldset className="act-field">
-            <legend className="act-legend">{LABELS.platforms}</legend>
-            {SUPER_REGIONS.map((region) => (
-              <div className="act-checks" role="group" aria-label={region} key={region}>
-                <b>{region}</b>
-                {PLATFORMS.filter((p) => superRegionForPlatform(p) === region).map((p) => (
-                  <label key={p}>
-                    <input type="checkbox" name="platforms" value={p} defaultChecked={platforms.includes(p)} />
-                    {p.toUpperCase()}
+      <div className="ops-section">
+        <ActionForm action={saveSettingsAction} submitLabel="Save settings" tone="primary">
+          <div className="act-form settings-groups" key={snapshot}>
+            <fieldset className="act-field">
+              <legend className="act-legend">{LABELS.platforms}</legend>
+              {SUPER_REGIONS.map((region) => (
+                <div className="act-checks" role="group" aria-label={region} key={region}>
+                  <b>{region}</b>
+                  {PLATFORMS.filter((p) => superRegionForPlatform(p) === region).map((p) => (
+                    <label key={p}>
+                      <input type="checkbox" name="platforms" value={p} defaultChecked={platforms.includes(p)} />
+                      {p.toUpperCase()}
+                    </label>
+                  ))}
+                </div>
+              ))}
+              <Origin field={view.platforms} />
+            </fieldset>
+
+            <fieldset className="act-field">
+              <legend className="act-legend">{LABELS.tiers}</legend>
+              <div className="act-checks">
+                {RANK_OPTIONS.map((t) => (
+                  <label key={t}>
+                    <input type="checkbox" name="tiers" value={t} defaultChecked={tiers.includes(t)} />
+                    {t}
                   </label>
                 ))}
               </div>
-            ))}
-            <Origin field={view.platforms} />
-          </fieldset>
+              <span className="act-help">
+                &quot;all&quot; must be the only box checked. Only Master, Grandmaster and Challenger
+                players are discovered from the ladder; lower ranks only filter players already known
+                from matches. The comp tier list is elected from Master and above regardless.
+              </span>
+              <Origin field={view.tiers} />
+            </fieldset>
 
-          <fieldset className="act-field">
-            <legend className="act-legend">{LABELS.tiers}</legend>
-            <div className="act-checks">
-              {RANK_OPTIONS.map((t) => (
-                <label key={t}>
-                  <input type="checkbox" name="tiers" value={t} defaultChecked={tiers.includes(t)} />
-                  {t}
-                </label>
-              ))}
+            <div className="act-fields">
+              {(Object.keys(NUMBERS) as NumberSettingKey[]).map((key) => {
+                const { value, default: fallback } = view[key];
+                // Widened to the default, or the browser would refuse to submit a
+                // form holding an unusual .env value.
+                const min = Math.min(NUMBER_RANGES[key].min, fallback);
+                const max = Math.max(NUMBER_RANGES[key].max, fallback);
+                return (
+                  <div className="act-field" key={key}>
+                    <label htmlFor={key}>{LABELS[key]} ({NUMBERS[key].unit})</label>
+                    <input className="act-input" id={key} name={key} type="number" inputMode="numeric"
+                      step={1} min={min} max={max} required defaultValue={value}
+                      aria-describedby={`${key}-help`} />
+                    <span className="act-help" id={`${key}-help`}>
+                      {NUMBERS[key].help} Allowed: {NUMBER_RANGES[key].min} to {NUMBER_RANGES[key].max}.
+                    </span>
+                    <Origin field={view[key]} />
+                  </div>
+                );
+              })}
             </div>
-            <span className="act-help">
-              &quot;all&quot; must be the only box checked. Only Master, Grandmaster and Challenger
-              players are discovered from the ladder; lower ranks only filter players already known
-              from matches. The comp tier list is elected from Master and above regardless.
-            </span>
-            <Origin field={view.tiers} />
-          </fieldset>
-
-          <div className="act-fields">
-            {(Object.keys(NUMBERS) as NumberSettingKey[]).map((key) => {
-              const { value, default: fallback } = view[key];
-              // Widened to the default, or the browser would refuse to submit a
-              // form holding an unusual .env value.
-              const min = Math.min(NUMBER_RANGES[key].min, fallback);
-              const max = Math.max(NUMBER_RANGES[key].max, fallback);
-              return (
-                <div className="act-field" key={key}>
-                  <label htmlFor={key}>{LABELS[key]} ({NUMBERS[key].unit})</label>
-                  <input className="act-input" id={key} name={key} type="number" inputMode="numeric"
-                    step={1} min={min} max={max} required defaultValue={value}
-                    aria-describedby={`${key}-help`} />
-                  <span className="act-help" id={`${key}-help`}>
-                    {NUMBERS[key].help} Allowed: {NUMBER_RANGES[key].min} to {NUMBER_RANGES[key].max}.
-                  </span>
-                  <Origin field={view[key]} />
-                </div>
-              );
-            })}
           </div>
-        </div>
-      </ActionForm>
+        </ActionForm>
+      </div>
 
       {/* Its own section because forms cannot nest. Every row keeps its form
           mounted, so the outcome of a reset stays visible after the refresh. */}

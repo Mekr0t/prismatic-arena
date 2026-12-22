@@ -8,7 +8,7 @@ import { workerSet } from '@/server/queue/crawl-window';
 import { assertRedis, kickPipeline, pipelineBusy, withShortRedis } from '@/server/queue/kick';
 import { makeQueue, QUEUE, type QueueName } from '@/server/queue/queues';
 import {
-  HEARTBEAT_KEY, RESTART_KEY, RESTART_TTL_SECONDS, workerHealth,
+  HEARTBEAT_KEY, RESTART_KEY, RESTART_TTL_SECONDS, RESTARTING_KEY, workerHealth,
 } from '@/server/queue/worker-health';
 
 // What the admin may do to the worker. Everything goes through Redis: the web
@@ -84,7 +84,7 @@ export async function getPauseState(): Promise<PauseState> {
 }
 
 export function readWorkerHealth() {
-  return workerHealth(() => withShortRedis((client) => client.get(HEARTBEAT_KEY)));
+  return workerHealth(() => withShortRedis((client) => client.mget(HEARTBEAT_KEY, RESTARTING_KEY)));
 }
 
 async function requireRedis(): Promise<void> {
@@ -141,6 +141,9 @@ export async function requestRestart(): Promise<string> {
   if (health.status === 'Unknown') {
     throw new AdminInputError('Could not read the worker heartbeat; nothing was requested.');
   }
+  if (health.status === 'Restarting') {
+    throw new AdminInputError('The worker is already restarting.');
+  }
   if (health.status === 'Offline') {
     throw new AdminInputError(
       'No worker is online, and the web app cannot start one. Run `npm run worker`.',
@@ -159,7 +162,7 @@ export async function requestRestart(): Promise<string> {
   }
   return (
     'Restart requested. The worker picks it up within 15 s and finishes its running jobs first, ' +
-    'which can take several minutes. It shows Offline meanwhile; do not start a second one.'
+    'which can take several minutes. It shows Restarting meanwhile; do not start a second one.'
   );
 }
 
@@ -179,7 +182,9 @@ async function requireRunning(group: WorkerGroup): Promise<void> {
 
 async function offlineNote(): Promise<string> {
   const { status } = await readWorkerHealth();
-  return status === 'Online' ? '' : ' No worker is online; it will run when one starts (`npm run worker`).';
+  if (status === 'Online') return '';
+  if (status === 'Restarting') return ' The worker is restarting; it will run when it is back.';
+  return ' No worker is online; it will run when one starts (`npm run worker`).';
 }
 
 /** Add under a stable id. False when that job is already queued or running. */

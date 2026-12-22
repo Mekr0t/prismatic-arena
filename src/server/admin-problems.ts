@@ -25,6 +25,8 @@ export const INGEST_STAGES: readonly string[] = ['ladder-crawl', 'match-fetch', 
 
 export const AUTH_WINDOW_MINUTES = 15;
 export const STALL_MIN_MINUTES = 20;
+/** How far back the loader looks for a crawler run that stored a match. */
+export const STORED_LOOKBACK_DAYS = 7;
 /** A stall this many times over its threshold stops being a slow patch. */
 export const STALL_ERROR_FACTOR = 3;
 export const BAD_REQUEST_MIN = 20;
@@ -95,16 +97,22 @@ function patchProblem({ currentPatches, calendar }: ProblemInput, now: number): 
 
 function stallProblem({ worker, pause, ingest, crawlMin }: ProblemInput, now: number): Problem | null {
   if (worker.status !== 'Online' || (pause.status === 'ok' && pause.ingest)) return null;
-  if (!ingest?.lastStoredAt) return null;
+  if (!ingest) return null;
   const threshold = Math.max(STALL_MIN_MINUTES, crawlMin * 2);
-  const age = (now - Date.parse(ingest.lastStoredAt)) / MINUTE;
+  // No timestamp means nothing within the loader's window, so at least that old.
+  const age = ingest.lastStoredAt
+    ? (now - Date.parse(ingest.lastStoredAt)) / MINUTE
+    : STORED_LOOKBACK_DAYS * 24 * 60;
   if (age <= threshold) return null;
   return {
     id: 'ingest-stalled',
     severity: age > threshold * STALL_ERROR_FACTOR ? 'error' : 'warn',
     title: 'No new matches',
-    detail: `The worker is online, but no new match has been stored for ${Math.floor(age)} minutes ` +
-      `(expected within ${threshold}).`,
+    detail: 'The worker is online, but ' +
+      (ingest.lastStoredAt
+        ? `no new match has been stored for ${Math.floor(age)} minutes`
+        : `the crawler has stored none in the last ${STORED_LOOKBACK_DAYS} days`) +
+      ` (expected within ${threshold} minutes).`,
     href: '/admin/crawl',
     linkLabel: 'Crawl health',
   };
@@ -114,7 +122,15 @@ export function detectProblems(input: ProblemInput, now: number): Problem[] {
   const { worker, pause, usage, ingest, stages, unavailable } = input;
   const found: (Problem | null)[] = [];
 
-  if (worker.status === 'Offline') {
+  if (worker.status === 'Restarting') {
+    found.push({
+      id: 'worker-restarting',
+      severity: 'info',
+      title: 'Worker is restarting',
+      detail: 'A restart was requested. Running jobs finish first, then the new worker takes over; ' +
+        'do not start a second one.',
+    });
+  } else if (worker.status === 'Offline') {
     found.push({
       id: 'worker-offline',
       severity: 'error',
@@ -143,7 +159,7 @@ export function detectProblems(input: ProblemInput, now: number): Problem[] {
   const key = keyProblem(input);
   const patch = patchProblem(input, now);
   found.push(key, patch);
-  if (ingest && ingest.lastStoredAt === null) {
+  if (ingest && !ingest.hasMatches) {
     found.push({
       id: 'no-matches',
       severity: 'info',

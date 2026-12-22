@@ -27,7 +27,7 @@ function input(over: Partial<ProblemInput> = {}): ProblemInput {
     crawlMin: 30,
     calendar: { requireCalendar: true, setNumber: 19, invalidSet: false },
     usage: usage(),
-    ingest: { lastStoredAt: ago(1), storedLastHour: 10 },
+    ingest: { lastStoredAt: ago(1), hasMatches: true, storedLastHour: 10 },
     currentPatches: [{ patch: '18.1', setNumber: 19, releasedAt: ago(1000) }],
     stages: stages(),
     failures: [],
@@ -36,7 +36,8 @@ function input(over: Partial<ProblemInput> = {}): ProblemInput {
   };
 }
 const ids = (over: Partial<ProblemInput> = {}) => detectProblems(input(over), NOW).map((p) => p.id);
-const stored = (minutes: number) => ({ lastStoredAt: ago(minutes), storedLastHour: 0 });
+const stored = (minutes: number) => ({ lastStoredAt: ago(minutes), hasMatches: true, storedLastHour: 0 });
+const EMPTY_INGEST = { lastStoredAt: null, hasMatches: false, storedLastHour: 0 };
 
 test('healthy input has no problems', () => {
   assert.deepEqual(ids(), []);
@@ -47,6 +48,13 @@ test('offline worker: one error with the command, derived stall and staleness su
     input({ worker: { status: 'Offline' }, ingest: stored(999), stages: stages(STAGES) }), NOW);
   assert.deepEqual(problems.map((p) => [p.id, p.severity, p.command]),
     [['worker-offline', 'error', 'npm run worker']]);
+});
+
+test('restarting worker: a calm note without a command, derived notices suppressed', () => {
+  const problems = detectProblems(
+    input({ worker: { status: 'Restarting' }, ingest: stored(999), stages: stages(STAGES) }), NOW);
+  assert.deepEqual(problems.map((p) => [p.id, p.severity, p.command]),
+    [['worker-restarting', 'info', undefined]]);
 });
 
 test('unknown worker state is an error and suppresses the same', () => {
@@ -77,8 +85,15 @@ test('stall threshold is twice the crawl interval, at least 20 minutes, error be
 });
 
 test('no matches at all is a calm note, not a stall', () => {
-  const problems = detectProblems(input({ ingest: { lastStoredAt: null, storedLastHour: 0 } }), NOW);
+  const problems = detectProblems(input({ ingest: EMPTY_INGEST }), NOW);
   assert.deepEqual(problems.map((p) => [p.id, p.severity]), [['no-matches', 'info']]);
+});
+
+test('matches exist but none stored by the crawler within the window is a stall', () => {
+  const ingest = { lastStoredAt: null, hasMatches: true, storedLastHour: 0 };
+  const [problem] = detectProblems(input({ ingest }), NOW);
+  assert.deepEqual([problem.id, problem.severity], ['ingest-stalled', 'error']);
+  assert.match(problem.detail, /none in the last 7 days/);
 });
 
 test('rejected key: only the last 15 minutes count, and it absorbs stall and ingest staleness', () => {
@@ -137,7 +152,7 @@ test('failed reads are reported and the other sources still are', () => {
 
 test('errors sort before warnings before notes', () => {
   const problems = detectProblems(input({
-    ingest: { lastStoredAt: null, storedLastHour: 0 },
+    ingest: EMPTY_INGEST,
     pause: { status: 'ok', ingest: true, compute: false },
     currentPatches: [],
   }), NOW);

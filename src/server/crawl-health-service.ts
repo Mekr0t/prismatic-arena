@@ -4,6 +4,8 @@ import { superRegionForRegionCode, regionCodesFor } from '@/config/regions';
 import { inScopeBuckets } from '@/config/rank-buckets';
 import { Queue, type RedisOptions } from 'bullmq';
 import { queueStates } from '@/server/jobs-service';
+import { groupPauseState } from '@/server/worker-control';
+import { staleLimits } from './queue/worker-health';
 import { bullConnection } from '@/server/queue/connection';
 import { QUEUE } from '@/server/queue/queues';
 import { workerSet } from './queue/crawl-window';
@@ -96,6 +98,10 @@ export interface CrawlHealth {
   lastCrawlSuccess: string | null;
   /** Minutes since that success, or null if there has never been one. */
   crawlStaleMinutes: number | null;
+  /** The same ladder-crawl limit the overview judges by. */
+  crawlLimitMinutes: number;
+  /** False when the queues cannot be read: an unknown pause hides nothing. */
+  ingestPaused: boolean;
 }
 
 /** Which rank buckets the queued match-fetch work belongs to. */
@@ -129,9 +135,14 @@ async function readWaitingBuckets(): Promise<{ bucket: string; jobs: number }[]>
 }
 
 /** Queue depths, and the buckets of the work actually waiting. */
-async function readQueues(): Promise<Pick<CrawlHealth, 'queues' | 'queuesError' | 'waitingByBucket'>> {
+async function readQueues(): Promise<
+  Pick<CrawlHealth, 'queues' | 'queuesError' | 'waitingByBucket' | 'ingestPaused'>
+> {
   const states = await queueStates();
-  if (!states.available) return { queues: [], queuesError: states.reason, waitingByBucket: [] };
+  if (!states.available) {
+    return { queues: [], queuesError: states.reason, waitingByBucket: [], ingestPaused: false };
+  }
+  const ingestPaused = groupPauseState(states.queues).ingest;
   const queues = states.queues.map((q) => ({
     name: q.name,
     waiting: q.waiting + q.prioritized + q.paused,
@@ -143,7 +154,12 @@ async function readQueues(): Promise<Pick<CrawlHealth, 'queues' | 'queuesError' 
   // being honoured: a queue full of iron_gold under an apex-only scope is a
   // backlog from before the scope changed, not new work.
   const pending = queues.find((q) => q.name === QUEUE.matchFetch)?.waiting ?? 0;
-  return { queues, queuesError: null, waitingByBucket: pending > 0 ? await readWaitingBuckets() : [] };
+  return {
+    queues,
+    queuesError: null,
+    waitingByBucket: pending > 0 ? await readWaitingBuckets() : [],
+    ingestPaused,
+  };
 }
 
 /**
@@ -200,7 +216,8 @@ export async function checkConsistency(): Promise<ScopeCheck[]> {
 }
 
 export async function getCrawlHealth(): Promise<CrawlHealth> {
-  const { tiers, platforms, recrawlHours } = await getCrawlSettings();
+  const settings = await getCrawlSettings();
+  const { tiers, platforms, recrawlHours } = settings;
   const scopeUpper = tiers.map((t) => t.toUpperCase());
   const buckets = inScopeBuckets(tiers);
 
@@ -338,5 +355,7 @@ export async function getCrawlHealth(): Promise<CrawlHealth> {
     crawlStaleMinutes: crawlRow[0]?.last
       ? Math.round((Date.now() - new Date(crawlRow[0].last).getTime()) / 60000)
       : null,
+    crawlLimitMinutes: staleLimits(settings)['ladder-crawl'],
+    ingestPaused: queueInfo.ingestPaused,
   };
 }

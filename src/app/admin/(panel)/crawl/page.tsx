@@ -98,8 +98,9 @@ export default async function CrawlHealthPage({
   // The producer's own heartbeat, not an inference from queue depth. A crawl
   // that has not succeeded in a while is the state that looked like "merely
   // slow" for hours, because the queue kept draining a backlog underneath it.
-  const CRAWL_STALE_MINUTES = 20;
-  const crawlStalled = h.crawlStaleMinutes === null || h.crawlStaleMinutes > CRAWL_STALE_MINUTES;
+  // A paused crawl is late on purpose.
+  const crawlStalled = !h.ingestPaused &&
+    (h.crawlStaleMinutes === null || h.crawlStaleMinutes > h.crawlLimitMinutes);
   const staleFlow = h.byBucket.length === 0;
 
   return (
@@ -145,7 +146,7 @@ export default async function CrawlHealthPage({
           <p className="ops-empty">
             {h.lastCrawlSuccess === null
               ? 'ladder-crawl has never completed a pass.'
-              : `ladder-crawl last succeeded ${ago(h.lastCrawlSuccess)}, over the ${CRAWL_STALE_MINUTES}-minute threshold.`}{' '}
+              : `ladder-crawl last succeeded ${ago(h.lastCrawlSuccess)}, over the ${h.crawlLimitMinutes}-minute threshold.`}{' '}
             Nothing new is being enqueued. Ingestion can still look healthy for a while in
             this state, because the match-fetch queue keeps draining whatever was already in
             it — check the job list on the pipeline page for the failure.

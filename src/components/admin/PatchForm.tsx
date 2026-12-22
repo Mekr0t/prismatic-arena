@@ -103,6 +103,11 @@ export function PatchForm({ patches }: { patches: PatchRow[] }) {
             </table>
           </div>
         )}
+        {patches.some((p) => p.needsElect) ? (
+          <p className="ops-foot">
+            Re-election pending clears after the next pipeline pass; reload the page to check.
+          </p>
+        ) : null}
       </div>
 
       <div className="ops-section">
@@ -158,6 +163,7 @@ export function PatchForm({ patches }: { patches: PatchRow[] }) {
         ) : null}
 
         <ActionForm
+          className="patch-apply"
           action={apply}
           submitLabel="Apply"
           tone="primary"

@@ -25,7 +25,7 @@ const control = await import('@/server/worker-control');
 const { kickPipeline, withShortRedis, closeKick } = await import('@/server/queue/kick');
 const { downstreamBusy } = await import('@/server/queue/chain');
 const { makeQueue, QUEUE } = await import('@/server/queue/queues');
-const { HEARTBEAT_KEY, RESTART_KEY } = await import('@/server/queue/worker-health');
+const { HEARTBEAT_KEY, RESTART_KEY, RESTARTING_KEY, RESTARTING_TTL_SECONDS } = await import('@/server/queue/worker-health');
 const { getCrawlSettings } = await import('@/server/crawl-settings');
 const { PLATFORMS } = await import('@/config/regions');
 
@@ -74,7 +74,7 @@ const queues = Object.values(QUEUE).map((name) => makeQueue(name));
 const queue = (name: string) => queues.find((q) => q.name === name)!;
 const wipe = async () => {
   for (const q of queues) await q.obliterate({ force: true });
-  await withShortRedis((r) => r.del(HEARTBEAT_KEY, RESTART_KEY));
+  await withShortRedis((r) => r.del(HEARTBEAT_KEY, RESTART_KEY, RESTARTING_KEY));
 };
 const pausedFlags = () => Promise.all(queues.map((q) => q.isPaused()));
 const jobCount = async (name: string) => {
@@ -211,6 +211,12 @@ async function supervisorCheck() {
 
     const asked = Date.now();
     await control.requestRestart();
+    await until(async () => (await control.readWorkerHealth()).status === 'Restarting',
+      30_000, 'the restarting state');
+    const markerTtl = await withShortRedis((r) => r.ttl(RESTARTING_KEY));
+    assert.ok(markerTtl > 0 && markerTtl <= RESTARTING_TTL_SECONDS, `marker ttl ${markerTtl}`);
+    await assert.rejects(control.requestRestart(), /already restarting/);
+    ok('the worker reports restarting while it has no heartbeat');
     const second = await until(async () => {
       const beat = await online();
       return beat && beat.pid !== first.pid ? beat : false;
@@ -218,6 +224,8 @@ async function supervisorCheck() {
     assert.equal(second.restarts, 1);
     assert.equal(alive(first.pid), false);
     assert.equal(await withShortRedis((r) => r.get(RESTART_KEY)), null);
+    await until(async () => (await withShortRedis((r) => r.get(RESTARTING_KEY))) === null,
+      5_000, 'the restart marker to clear');
     await sleep(2_000);
     assert.equal(await queue(QUEUE.cluster).getJob('boot-cluster'), undefined);
     ok(`restarted as ${second.pid} after ${Math.round((Date.now() - asked) / 1000)} s, without repeating --now`);

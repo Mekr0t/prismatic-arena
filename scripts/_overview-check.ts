@@ -82,13 +82,14 @@ async function main() {
     );
     for (const type of Object.keys(staleLimits())) await job(type, 'success', 1);
     const stored = await job('match-fetch', 'success', 1, 7);
-    const failed = await job('cluster', 'failed', 2, 0, `${RUN} boom`);
+    await job('cluster', 'failed', 2, 0, `${RUN} boom`);
 
     const healthy = await problems();
     assert.deepEqual(healthy.ids, []);
     assert.equal(healthy.input.ingest?.storedLastHour, 7);
     assert.equal(healthy.input.usage?.totals.requests, 40);
-    assert.equal(healthy.input.failures?.[0].id, failed);
+    // RUN's digits are normalised away, as identifiers are.
+    assert.ok(healthy.input.failures?.some((f) => f.jobType === 'cluster' && f.message === 'overviewcheckN boom'));
     console.log('ok  healthy');
 
     await query('UPDATE api_usage SET err_auth = 2 WHERE region = $1', [RUN]);
@@ -112,6 +113,18 @@ async function main() {
     assert.deepEqual(stalled.ids, ['ingest-stalled']);
     assert.equal(stalled.input.ingest?.storedLastHour, 0);
     console.log('ok  stalled ingest');
+
+    await query(
+      `UPDATE ingestion_jobs
+          SET finished_at = now() - interval '8 days', created_at = now() - interval '8 days'
+        WHERE id = $1`,
+      [stored],
+    );
+    const old = await problems();
+    assert.deepEqual(old.ids, ['ingest-stalled']);
+    assert.equal(old.input.ingest?.lastStoredAt, null);
+    assert.equal(old.input.ingest?.hasMatches, true);
+    console.log('ok  nothing stored in the window, matches not empty');
   } finally {
     await query('DELETE FROM ingestion_jobs WHERE id = ANY($1::bigint[])', [jobs]);
     await query('DELETE FROM api_usage WHERE region = $1', [RUN]);

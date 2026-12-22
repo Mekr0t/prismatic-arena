@@ -33,10 +33,11 @@ export async function WorkerControls() {
   const paused = (group: WorkerGroup) => state.status === 'ok' && state[group];
   const restartBlocked =
     health.status === 'Unknown' ? 'Restart is unavailable: the worker heartbeat cannot be read.'
-      : health.status === 'Offline' ? 'Restart is unavailable: no worker is online.'
-        : health.beat.restarts === null
-          ? 'Restart is unavailable: this worker runs without the supervisor. Start it with npm run worker.'
-          : null;
+      : health.status === 'Restarting' ? 'Restart is unavailable: the worker is already restarting.'
+        : health.status === 'Offline' ? 'Restart is unavailable: no worker is online.'
+          : health.beat.restarts === null
+            ? 'Restart is unavailable: this worker runs without the supervisor. Start it with npm run worker.'
+            : null;
 
   return (
     <div className="ops-section">
@@ -95,8 +96,9 @@ export async function WorkerControls() {
         {paused('ingest') ? 'Ingest is paused: resume it to run a crawl or rank resolve. ' : ''}
         {paused('compute') ? 'Compute is paused: resume it to run the pipeline.' : ''}
       </p>
-      <div className="ops-health">
+      <div className="run-grid">
         <ActionForm
+          className="run-cell"
           action={runWorkerAction}
           submitLabel="Crawl region"
           disabled={down || paused('ingest') || platforms.length === 0}
@@ -108,13 +110,18 @@ export async function WorkerControls() {
             </select>
           </label>
         </ActionForm>
-        <ActionForm action={runWorkerAction} submitLabel="Resolve ranks" disabled={down || paused('ingest')}>
+        <ActionForm className="run-cell" action={runWorkerAction} submitLabel="Resolve ranks"
+          disabled={down || paused('ingest')}>
+          <span className="act-field">Ranks</span>
           <input type="hidden" name="target" value="rank-resolve" />
         </ActionForm>
-        <ActionForm action={runWorkerAction} submitLabel="Run whole pipeline" disabled={down || paused('compute')}>
+        <ActionForm className="run-cell" action={runWorkerAction} submitLabel="Run whole pipeline"
+          disabled={down || paused('compute')}>
+          <span className="act-field">Pipeline</span>
           <input type="hidden" name="target" value="pipeline" />
         </ActionForm>
-        <ActionForm action={runWorkerAction} submitLabel="Run from stage" disabled={down || paused('compute')}>
+        <ActionForm className="run-cell" action={runWorkerAction} submitLabel="Run from stage"
+          disabled={down || paused('compute')}>
           <label className="act-field">
             Stage
             <select className="act-input" name="target" disabled={down}>

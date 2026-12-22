@@ -1,9 +1,11 @@
 import { query } from '@/lib/db';
 import { redis } from '@/lib/redis';
-import { HEARTBEAT_KEY, staleLimits, workerHealth } from './queue/worker-health';
+import { HEARTBEAT_KEY, RESTARTING_KEY, staleLimits, workerHealth } from './queue/worker-health';
 import { workerSet } from './queue/crawl-window';
 import { envDefaults, getCrawlSettings } from './crawl-settings';
 import { getPauseState } from '@/server/worker-control';
+import { errorGroups, type ErrorGroup } from '@/server/jobs-service';
+import { STORED_LOOKBACK_DAYS } from '@/server/admin-problems';
 
 // Read-side service for the admin overview: everything the page shows and
 // everything admin-problems.ts judges. Each source is read on its own and may
@@ -36,8 +38,11 @@ export interface UsageOverview {
   byMethod: MethodUsage[];
 }
 export interface IngestOverview {
-  /** When a match was last stored, ISO; null when there are none at all. */
+  /** When the crawler last stored a match, ISO; null when it has not within
+   *  STORED_LOOKBACK_DAYS. */
   lastStoredAt: string | null;
+  /** False only when the matches table is empty. */
+  hasMatches: boolean;
   storedLastHour: number;
 }
 export interface CurrentPatch {
@@ -50,13 +55,6 @@ export interface JobTypeHealth {
   lastSuccess: string | null;
   staleAfterMinutes: number;
 }
-export interface JobFailure {
-  id: number;
-  jobType: string;
-  region: string | null;
-  at: string;
-  error: string | null;
-}
 export interface OpsOverview {
   worker: Awaited<ReturnType<typeof workerHealth>>;
   pause: Awaited<ReturnType<typeof getPauseState>>;
@@ -67,7 +65,8 @@ export interface OpsOverview {
   ingest: IngestOverview | null;
   currentPatches: CurrentPatch[] | null;
   stages: JobTypeHealth[] | null;
-  failures: JobFailure[] | null;
+  /** The most frequent reasons of the last 24 hours. */
+  failures: ErrorGroup[] | null;
   /** Names of the database reads that failed. */
   unavailable: string[];
 }
@@ -153,22 +152,25 @@ async function readUsage(): Promise<UsageOverview> {
 // matches.ingested_at has no index, and this runs on every 15-second refresh, so
 // the crawler's own job rows answer instead: they are indexed by type and time,
 // and a profile page storing a match cannot hide a stalled crawl behind them.
-// matches is only scanned when no run in the last week stored anything, which is
-// also how "no matches at all" is told apart from a long stall.
+// For the same reason there is no fallback to matches: it is only asked whether
+// it holds anything, to tell a new install from a long stall.
 async function readIngest(): Promise<IngestOverview> {
-  const [row] = await query<{ last: Date | null; hour: number }>(
-    `SELECT COALESCE(
-              (SELECT finished_at FROM ingestion_jobs
-                WHERE job_type = 'match-fetch' AND items_done > 0 AND finished_at IS NOT NULL
-                  AND created_at > now() - interval '7 days'
-                ORDER BY created_at DESC LIMIT 1),
-              (SELECT MAX(ingested_at) FROM matches)
-            ) AS last,
+  const [row] = await query<{ last: Date | null; hour: number; has_matches: boolean }>(
+    `SELECT (SELECT finished_at FROM ingestion_jobs
+              WHERE job_type = 'match-fetch' AND items_done > 0 AND finished_at IS NOT NULL
+                AND created_at > now() - make_interval(days => $1::int)
+              ORDER BY created_at DESC LIMIT 1) AS last,
             (SELECT COALESCE(SUM(items_done), 0)::int FROM ingestion_jobs
               WHERE job_type = 'match-fetch' AND created_at > now() - interval '3 hours'
-                AND finished_at > now() - interval '1 hour') AS hour`,
+                AND finished_at > now() - interval '1 hour') AS hour,
+            EXISTS (SELECT 1 FROM matches) AS has_matches`,
+    [STORED_LOOKBACK_DAYS],
   );
-  return { lastStoredAt: row.last?.toISOString() ?? null, storedLastHour: row.hour };
+  return {
+    lastStoredAt: row.last?.toISOString() ?? null,
+    hasMatches: row.has_matches,
+    storedLastHour: row.hour,
+  };
 }
 
 async function readCurrentPatches(): Promise<CurrentPatch[]> {
@@ -200,24 +202,6 @@ async function readStages(schedule: Parameters<typeof staleLimits>[0], platforms
   }));
 }
 
-async function readFailures(): Promise<JobFailure[]> {
-  const rows = await query<{ id: number; job_type: string; region: string | null; at: Date; error: string | null }>(
-    `SELECT id::int AS id, job_type, region, COALESCE(finished_at, created_at) AS at, error
-       FROM ingestion_jobs
-      WHERE status = 'failed'
-      ORDER BY id DESC
-      LIMIT $1`,
-    [FAILURES_SHOWN],
-  );
-  return rows.map((r) => ({
-    id: r.id,
-    jobType: r.job_type,
-    region: r.region,
-    at: r.at.toISOString(),
-    error: r.error,
-  }));
-}
-
 function readCalendar(): OpsOverview['calendar'] {
   const requireCalendar = process.env.CRAWL_REQUIRE_CALENDAR === 'true';
   try {
@@ -242,7 +226,7 @@ export async function getOpsOverview(): Promise<OpsOverview> {
   const settings = attempt('crawler settings', getCrawlSettings());
   const [effective, worker, pause, usage, ingest, currentPatches, stages, failures] = await Promise.all([
     settings,
-    workerHealth(() => redis.get(HEARTBEAT_KEY)),
+    workerHealth(() => redis.mget(HEARTBEAT_KEY, RESTARTING_KEY)),
     readPause(),
     attempt('Riot request counters', readUsage()),
     attempt('stored matches', readIngest()),
@@ -251,7 +235,7 @@ export async function getOpsOverview(): Promise<OpsOverview> {
       const schedule = s ?? envDefaults();
       return readStages(schedule, schedule.platforms);
     })),
-    attempt('failed jobs', readFailures()),
+    attempt('failed jobs', errorGroups('24h').then((r) => r.groups.slice(0, FAILURES_SHOWN))),
   ]);
 
   return {

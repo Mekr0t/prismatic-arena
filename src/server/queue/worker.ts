@@ -2,7 +2,8 @@ import './env'; // MUST be first — loads .env AND validates it (see that file)
 import { Worker } from 'bullmq';
 import { redis } from '@/lib/redis';
 import {
-  HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, RESTART_EXIT_CODE, RESTART_KEY, type Heartbeat,
+  HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, RESTART_EXIT_CODE, RESTART_KEY,
+  RESTARTING_KEY, RESTARTING_TTL_SECONDS, type Heartbeat,
 } from './worker-health';
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
@@ -368,6 +369,7 @@ const consumers = [ladderWorker, matchWorker, rankWorker, clusterWorker, rollupW
 let stopping = false;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 let lastBeat = '';
+let restartMarkerCleared = false;
 function pulse() {
   if (stopping || redis.status !== 'ready' || !consumers.every(w => w.isRunning())) return;
   lastBeat = JSON.stringify({
@@ -376,12 +378,22 @@ function pulse() {
   } satisfies Heartbeat);
   void redis.set(HEARTBEAT_KEY, lastBeat, 'EX', OFFLINE_SECONDS)
     .catch(err => console.error('[worker] heartbeat failed', err.message));
+  // Once only: a later beat of a worker that is about to restart must not erase
+  // the marker it has just set.
+  if (!restartMarkerCleared) {
+    void redis.del(RESTARTING_KEY)
+      .then(() => { restartMarkerCleared = true; })
+      .catch(err => console.error('[worker] clearing the restart marker failed', err.message));
+  }
   // Unsupervised, an exit would be permanent, so the request is left to expire.
   if (process.env.WORKER_RESTARTS === undefined) return;
   void redis.getdel(RESTART_KEY)
-    .then(command => {
+    .then(async command => {
       if (command === null) return;
       console.log('[worker] restart requested from admin — finishing running jobs first');
+      // Before shutdown() drops the heartbeat. A failure only costs the label.
+      await redis.set(RESTARTING_KEY, '1', 'EX', RESTARTING_TTL_SECONDS)
+        .catch(err => console.error('[worker] setting the restart marker failed', err.message));
       return shutdown(RESTART_EXIT_CODE);
     })
     .catch(err => console.error('[worker] restart check failed', err.message));
