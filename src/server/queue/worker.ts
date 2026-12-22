@@ -3,7 +3,7 @@ import { Worker } from 'bullmq';
 import { redis } from '@/lib/redis';
 import {
   HEARTBEAT_KEY, HEARTBEAT_SECONDS, OFFLINE_SECONDS, RESTART_EXIT_CODE, RESTART_KEY,
-  RESTARTING_KEY, RESTARTING_TTL_SECONDS, type Heartbeat,
+  RESTARTING_KEY, RESTARTING_TTL_SECONDS, keepRestartMarker, type Heartbeat,
 } from './worker-health';
 import { bullConnection } from './connection';
 import { makeQueue, QUEUE } from './queues';
@@ -370,6 +370,7 @@ let stopping = false;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 let lastBeat = '';
 let restartMarkerCleared = false;
+const markRestarting = () => redis.set(RESTARTING_KEY, '1', 'EX', RESTARTING_TTL_SECONDS);
 function pulse() {
   if (stopping || redis.status !== 'ready' || !consumers.every(w => w.isRunning())) return;
   lastBeat = JSON.stringify({
@@ -389,10 +390,11 @@ function pulse() {
   if (process.env.WORKER_RESTARTS === undefined) return;
   void redis.getdel(RESTART_KEY)
     .then(async command => {
-      if (command === null) return;
+      // A signal that arrived meanwhile is a normal shutdown: no marker.
+      if (command === null || stopping) return;
       console.log('[worker] restart requested from admin — finishing running jobs first');
       // Before shutdown() drops the heartbeat. A failure only costs the label.
-      await redis.set(RESTARTING_KEY, '1', 'EX', RESTARTING_TTL_SECONDS)
+      await markRestarting()
         .catch(err => console.error('[worker] setting the restart marker failed', err.message));
       return shutdown(RESTART_EXIT_CODE);
     })
@@ -415,7 +417,14 @@ async function shutdown(exitCode = 0): Promise<void> {
     await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0",
       1, HEARTBEAT_KEY, lastBeat).catch(() => undefined);
   }
-  await Promise.all(consumers.map(w => w.close()));
+  // Only a requested restart keeps the marker alive through the drain. Stopped
+  // even when the drain throws, so that the marker then expires.
+  const stopMarker = exitCode === RESTART_EXIT_CODE ? keepRestartMarker(markRestarting) : undefined;
+  try {
+    await Promise.all(consumers.map(w => w.close()));
+  } finally {
+    stopMarker?.();
+  }
   await closeChain();
   process.exit(exitCode);
 }

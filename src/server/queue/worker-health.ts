@@ -14,7 +14,21 @@ export const RESTART_EXIT_CODE = 75;
  *  to start a second one. The next worker clears it; the TTL stops it from
  *  hiding a worker that never came back. */
 export const RESTARTING_KEY = 'tft:worker:restarting';
-export const RESTARTING_TTL_SECONDS = 10 * 60;
+export const RESTARTING_TTL_SECONDS = 3 * 60;
+
+/** Draining has no upper bound (a rate-limited crawl pass has taken ~18 min), so
+ *  no fixed TTL covers it: the old worker rewrites the marker until it is done,
+ *  and the TTL only has to outlive the gap to the next worker. Returns the stop. */
+export function keepRestartMarker(
+  write: () => Promise<unknown>,
+  everyMs = HEARTBEAT_SECONDS * 1000,
+): () => void {
+  const timer = setInterval(() => {
+    void write().catch((err: Error) => console.error('[worker] refreshing the restart marker failed', err.message));
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
 
 export interface Heartbeat {
   pid: number;
