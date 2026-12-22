@@ -17,6 +17,7 @@
 // and to the ranked queue. Everything is derived on read; no new tables.
 
 import { unstable_cache } from 'next/cache';
+import { getLineDetail } from './comp-line-detail-service';
 import { query } from '@/lib/db';
 import { getCatalog } from './static-data';
 import { COMPONENT_ITEMS } from './item-filters';
@@ -33,6 +34,7 @@ import {
   type CompStatRow,
 } from './comps-service';
 import { tierForScore } from './queue/comp-stats-math';
+import { regionCodesFor } from '@/config/regions';
 import { emblemsFromSignature } from './queue/comp-signature';
 import type {
   CompDetailVM,
@@ -277,7 +279,11 @@ export async function getCompDetail(
       : members;
   const buildMemberIds = buildMembers.map((m) => m.comp_id);
   const carryIds = header.identity.carries.map((c) => c.characterId);
-  const scope = [memberIds, patchId, region, rankBucket] as const;
+  // matches.region is the PLATFORM; `region` here is the super-region the
+  // derived tables are keyed by, so raw-board queries need it expanded or
+  // they match nothing at all (see regionCodesFor).
+  const regionCodes = regionCodesFor(region);
+  const scope = [memberIds, patchId, regionCodes, rankBucket] as const;
 
   // ── Board-level aggregations (SQL-side, small results). ─────────────────────
   const [unitStarRows, levelRows, placementRows, trendRows, bucketDayRows, carryItemRows] =
@@ -288,7 +294,7 @@ export async function getCompDetail(
            FROM match_participants mp
            JOIN matches m ON m.match_id = mp.match_id
           WHERE mp.comp_id = ANY($1::int[])
-            AND m.patch_id = $2 AND m.region = $3 AND mp.rank_bucket = $4
+            AND m.patch_id = $2 AND m.region = ANY($3::text[]) AND mp.rank_bucket = $4
             AND m.queue_id = 1100
        ),
        bu AS (
@@ -316,7 +322,7 @@ export async function getCompDetail(
          FROM match_participants mp
          JOIN matches m ON m.match_id = mp.match_id
         WHERE mp.comp_id = ANY($1::int[])
-          AND m.patch_id = $2 AND m.region = $3 AND mp.rank_bucket = $4
+          AND m.patch_id = $2 AND m.region = ANY($3::text[]) AND mp.rank_bucket = $4
           AND m.queue_id = 1100
         GROUP BY 1`,
       [...scope],
@@ -326,7 +332,7 @@ export async function getCompDetail(
          FROM match_participants mp
          JOIN matches m ON m.match_id = mp.match_id
         WHERE mp.comp_id = ANY($1::int[])
-          AND m.patch_id = $2 AND m.region = $3 AND mp.rank_bucket = $4
+          AND m.patch_id = $2 AND m.region = ANY($3::text[]) AND mp.rank_bucket = $4
           AND m.queue_id = 1100
         GROUP BY mp.placement`,
       [...scope],
@@ -350,7 +356,7 @@ export async function getCompDetail(
          FROM match_participants mp
          JOIN matches m ON m.match_id = mp.match_id
         WHERE mp.comp_id = ANY($1::int[])
-          AND m.patch_id = $2 AND m.region = $3 AND mp.rank_bucket = $4
+          AND m.patch_id = $2 AND m.region = ANY($3::text[]) AND mp.rank_bucket = $4
           AND m.queue_id = 1100
         GROUP BY 1
         ORDER BY 1`,
@@ -362,10 +368,10 @@ export async function getCompDetail(
       `SELECT m.game_datetime::date::text AS date, COUNT(*)::int AS boards
          FROM match_participants mp
          JOIN matches m ON m.match_id = mp.match_id
-        WHERE m.patch_id = $1 AND m.region = $2 AND mp.rank_bucket = $3
+        WHERE m.patch_id = $1 AND m.region = ANY($2::text[]) AND mp.rank_bucket = $3
           AND m.queue_id = 1100
         GROUP BY 1`,
-      [patchId, region, rankBucket],
+      [patchId, regionCodes, rankBucket],
     ),
     carryIds.length === 0 || buildMemberIds.length === 0
       ? Promise.resolve([] as CarryItemRow[])
@@ -375,10 +381,10 @@ export async function getCompDetail(
              JOIN matches m ON m.match_id = mp.match_id
              JOIN participant_units pu ON pu.participant_id = mp.id
             WHERE mp.comp_id = ANY($1::int[])
-              AND m.patch_id = $2 AND m.region = $3 AND mp.rank_bucket = $4
+              AND m.patch_id = $2 AND m.region = ANY($3::text[]) AND mp.rank_bucket = $4
               AND m.queue_id = 1100
               AND pu.character_id = ANY($5::text[])`,
-          [buildMemberIds, patchId, region, rankBucket, carryIds],
+          [buildMemberIds, patchId, regionCodes, rankBucket, carryIds],
         ),
   ]);
 
@@ -736,20 +742,26 @@ export async function getCompDetail(
 
 const DETAIL_CACHE_TTL = num(process.env.COMPS_CACHE_TTL_S, 300);
 
+/** Which model serves this page. See comps-service for why it is a flag. */
+const COMPS_MODEL = process.env.COMPS_MODEL === 'centroid' ? 'centroid' : 'legacy';
+
 const cachedCompDetail = unstable_cache(
   (
+    model: string,
     groupKey: string,
     patchId: number | null,
     region: string | null,
     rankBucket: string | null,
     variant: string | null,
-  ): Promise<CompDetailVM | null> =>
-    getCompDetail(groupKey, {
+  ): Promise<CompDetailVM | null> => {
+    const q: TierListQuery = {
       patchId: patchId ?? undefined,
       region: region ?? undefined,
       rankBucket: rankBucket ?? undefined,
       variant: variant ?? undefined,
-    }),
+    };
+    return model === 'centroid' ? getLineDetail(groupKey, q) : getCompDetail(groupKey, q);
+  },
   ['comps:detail'],
   { revalidate: DETAIL_CACHE_TTL, tags: ['comps'] },
 );
@@ -760,6 +772,7 @@ export function getCompDetailCached(
   q: TierListQuery = {},
 ): Promise<CompDetailVM | null> {
   return cachedCompDetail(
+    COMPS_MODEL,
     groupKey,
     q.patchId ?? null,
     q.region ?? null,

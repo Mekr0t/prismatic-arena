@@ -144,6 +144,20 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
     // frontier still gets explored; already-checked out-of-scope players sort
     // last and fall off the LIMIT.
     const scopeUpper = CRAWL.tiers.map((t) => t.toUpperCase());
+    // The explore cap exists because a tier lookup on a candidate that turns out
+    // to be OUT of scope is a wasted call. Under an open scope none is wasted —
+    // the player gets crawled whatever the tier says, and the lookup is what
+    // buckets their boards — so the cap must not apply, or a widened scope would
+    // silently throttle itself to a handful of new players per pass while the
+    // frontier it is meant to be draining sits untouched.
+    const openScope = CRAWL.tiers.some((t) => t.toLowerCase() === 'all');
+    // EVERY ::int HERE IS LOAD-BEARING. node-postgres sends parameters with no
+    // type OID, and make_interval's named arguments are overloaded, so inside a
+    // CASE Postgres cannot resolve the branches and falls back to text:
+    // "function make_interval(hours => text) does not exist". That threw on
+    // every pass, and the symptom was an idle queue rather than a loud failure —
+    // the backlog kept draining, so ingestion looked merely slow.
+    //
     // The tier TTL is PER CLASS. An in-scope tier is re-checked on the ordinary
     // window because those players are the sample and a demotion matters; a tier
     // already resolved OUT of scope (or resolved as unranked, hence NULL) is
@@ -155,10 +169,10 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
               (tier_checked_at IS NOT NULL
                AND tier_checked_at > now() - make_interval(hours =>
                      CASE WHEN tier IS NOT NULL AND upper(tier) = ANY($4::text[])
-                          THEN $3 ELSE $5 END)) AS tier_fresh
+                          THEN $3::int ELSE $5::int END)) AS tier_fresh
          FROM accounts
         WHERE last_crawled_at IS NULL
-           OR last_crawled_at < now() - make_interval(hours => $2)
+           OR last_crawled_at < now() - make_interval(hours => $2::int)
         ORDER BY (tier IS NOT NULL AND upper(tier) = ANY($4::text[])) DESC,
                  (tier IS NULL) DESC,
                  last_crawled_at ASC NULLS FIRST
@@ -199,7 +213,9 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
         // NOT mark the candidate crawled: it was never examined, so it stays at
         // the front of the frontier for the next pass instead of being burned
         // for the re-crawl window.
-        if (seed.tier === null && unknownLookups >= CRAWL.exploreUnknownPerPass) continue;
+        if (!openScope && seed.tier === null && unknownLookups >= CRAWL.exploreUnknownPerPass) {
+          continue;
+        }
         try {
           const entries = await riot.league.byPuuid(platform, puuid, Priority.BATCH);
           tier = entries.find((e) => e.queueType === RANKED_TFT)?.tier ?? null;
@@ -298,9 +314,36 @@ export async function runLadderCrawl(data: LadderCrawlJob, ctx: JobContext): Pro
       );
     }
 
+    // STAMP boards whose player's tier we have since resolved. A board is
+    // written with the tier known at persist time, and for a player discovered
+    // in that very match that is nothing — so without this the column would only
+    // ever describe accounts the crawl had already drained. This is the right
+    // place for it because this stage is what resolves tiers in the first place;
+    // it is one indexed UPDATE, bounded so it can never turn a 5-minute pass
+    // into a table sweep. Boards are stamped ONCE and never re-stamped: the tier
+    // is as-sampled, and a stats site that retroactively re-ranks its own
+    // history cannot be aggregated.
+    const stampLimit = envInt('CRAWL_TIER_STAMP_LIMIT', 20_000);
+    const stamped = await query(
+      `WITH pending AS (
+         SELECT mp.id, upper(a.tier) AS tier
+           FROM match_participants mp
+           JOIN accounts a ON a.puuid = mp.puuid AND a.tier IS NOT NULL
+          WHERE mp.tier IS NULL
+          LIMIT $1
+       )
+       UPDATE match_participants mp SET tier = p.tier
+         FROM pending p WHERE p.id = mp.id
+       RETURNING mp.id`,
+      [stampLimit],
+    );
+    if (stamped.length > 0) {
+      console.log(`[ladder-crawl] stamped ${stamped.length} board(s) with a newly resolved tier`);
+    }
+
     console.log(
       `[ladder-crawl] frontier drain — ${seeds.length} candidates, enqueued ${enqueued}, ` +
-        `tier lookups ${tierLookups} (${unknownLookups} exploratory), ` +
+        `tier lookups ${tierLookups} (${unknownLookups} exploratory${openScope ? ', uncapped: open scope' : ''}), ` +
         `out-of-scope skipped ${skippedOutOfScope}, budget left ${fetchBudget}`,
     );
   } finally {
@@ -329,8 +372,8 @@ export async function releaseCrawlCandidate(puuid: string): Promise<void> {
   const retryMinutes = envInt('CRAWL_FAILED_RETRY_MINUTES', 15);
   await query(
     `UPDATE accounts
-        SET last_crawled_at = now() - make_interval(hours => $2) + make_interval(mins => $3)
-      WHERE puuid = $1`,
+        SET last_crawled_at = now() - make_interval(hours => $2::int) + make_interval(mins => $3::int)
+      WHERE puuid = $1::text`,
     [puuid, recrawlHours, retryMinutes],
   );
 }

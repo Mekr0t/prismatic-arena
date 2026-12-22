@@ -9,6 +9,7 @@ import { makeQueue, QUEUE, type QueueName } from './queues';
 //   rollup   → DELETEs and rebuilds comp_stats + bucket_totals from those stamps
 //   merge    → reads comp_stats, writes comps.meta_comp
 //   trend-tier → reads comp_stats, writes comp_stat_trends + tier_list_entries
+//   elect      → reads boards, writes comp_lines + line_stats + line_id
 //
 // Running them on separate cadences let them interleave, and two of those
 // interleavings corrupt what the read path serves: a rollup that starts mid-
@@ -24,6 +25,12 @@ const NEXT: Partial<Record<QueueName, QueueName>> = {
   [QUEUE.cluster]: QUEUE.rollup,
   [QUEUE.rollup]: QUEUE.merge,
   [QUEUE.merge]: QUEUE.trendTier,
+  // ELECT RUNS LAST, ON PURPOSE, while it is the new and untrusted model. It
+  // reads boards and writes only its own tables, so nothing downstream needs it
+  // — and putting it at the tail means a failure in it cannot stop the stats the
+  // site actually serves from updating. It moves to the front of the chain when
+  // it becomes the primary model and rollup starts depending on its stamps.
+  [QUEUE.trendTier]: QUEUE.elect,
 };
 
 /** The stage the scheduler kicks; everything downstream follows from it. */
@@ -93,6 +100,36 @@ export async function advanceChain(from: QueueName, setNumber?: number): Promise
     },
   );
   console.log(`[chain] ${from} → ${next}${setNumber ? ` (set ${setNumber})` : ''}`);
+}
+
+/**
+ * True when any stage of the chain is still in flight.
+ *
+ * WHY THE CHAIN ALONE IS NOT ENOUGH. Chaining removes concurrency *within* a
+ * pass — each stage starts from a settled predecessor — but the SCHEDULER kicks
+ * the head on a fixed cadence and knows nothing about whether the previous pass
+ * has finished. A repeatable job gets a fresh id every firing, so the stable
+ * `chain-<stage>` dedupe does not cover it. While a pass fits inside the
+ * interval that is invisible; once it does not, the head starts a second pass
+ * and stages from the two passes run side by side.
+ *
+ * Observed 2026-09-04, after the dataset grew ~2.5x in a day: merge at 1,028 s
+ * and cluster at 796 s running SIMULTANEOUSLY, with everything behind them
+ * queued on locks — exactly the interleaving this file's header says corrupts
+ * what the read path serves (a rollup over half-stamped boards, a prune while
+ * trend-tier regenerates).
+ */
+export async function downstreamBusy(): Promise<boolean> {
+  // Cluster is deliberately NOT checked: it is the head, so its own job is
+  // always active when this is called, and its concurrency of 1 already makes
+  // cluster-on-cluster impossible. What has to be excluded is a head starting
+  // while a LATER stage of the previous pass is still working.
+  const stages: QueueName[] = [QUEUE.rollup, QUEUE.merge, QUEUE.trendTier, QUEUE.elect];
+  for (const name of stages) {
+    const counts = await queueFor(name).getJobCounts('active', 'waiting', 'delayed');
+    if ((counts.active ?? 0) + (counts.waiting ?? 0) + (counts.delayed ?? 0) > 0) return true;
+  }
+  return false;
 }
 
 /** Close the producer connections (worker shutdown). */

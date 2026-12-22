@@ -11,8 +11,9 @@ import { runCluster, type ClusterJob } from './stages/cluster';
 import { runRollup, type RollupJob } from './stages/rollup';
 import { runTrendTier, type TrendTierJob } from './stages/trend-tier';
 import { runMerge, type MergeJob } from './stages/merge';
+import { runElect, type ElectJob } from './stages/elect';
 import { registerSchedules, clearSchedules } from './scheduler';
-import { advanceChain, closeChain, CHAIN_ENABLED } from './chain';
+import { advanceChain, downstreamBusy, closeChain, CHAIN_ENABLED } from './chain';
 
 // Worker process. Each stage runs here as its own BullMQ worker in one process
 // (the "one process, split by stage" shape) so pulling any onto its own machine
@@ -30,6 +31,7 @@ import { advanceChain, closeChain, CHAIN_ENABLED } from './chain';
 //   RUN_CLUSTER=1        one cluster sweep            (optional CLUSTER_SET)
 //   RUN_ROLLUP=1         one rollup pass
 //   RUN_TREND_TIER=1     one trend-tier pass
+//   RUN_ELECT=1          one elect pass                (optional ELECT_SET)
 //   RUN_SCHEDULER=1      register repeatable schedules and self-drive (leave running)
 //   SCHED_CLEAR=1        remove the repeatable schedules and exit
 //
@@ -65,9 +67,20 @@ const matchWorker = new Worker<MatchFetchJob>(
 
 const clusterWorker = new Worker<ClusterJob>(
   QUEUE.cluster,
-  (job) =>
+  async (job) => {
+    // SKIP RATHER THAN OVERLAP. The scheduler kicks the head on a cadence and
+    // cannot see whether the previous pass is still draining; once a pass takes
+    // longer than the interval, stages from two passes run side by side —
+    // measured 2026-09-04 with merge and cluster both live for over ten minutes,
+    // everything behind them stacked on locks. The stages are full recomputes,
+    // so a skipped tick loses nothing: the next one starts from settled state.
+    if (CHAIN_ENABLED && (await downstreamBusy())) {
+      console.log('[cluster] previous pipeline pass still in flight — skipping this tick');
+      return;
+    }
     // Cross-region full sweep over stored boards — region is null (not per-shard).
-    withJobTracking('cluster', null, (ctx) => runCluster(job.data, ctx)),
+    return withJobTracking('cluster', null, (ctx) => runCluster(job.data, ctx));
+  },
   // Concurrency 1: a single full re-cluster pass; two at once would just contend.
   { connection: bullConnection, concurrency: 1, lockDuration: LONG_LOCK },
 );
@@ -150,7 +163,26 @@ mergeWorker.on('failed', (job, err) =>
 );
 mergeWorker.on('error', (err) => console.error('[merge] error:', err));
 
-trendTierWorker.on('completed', (job) => console.log(`[trend-tier] completed: ${job.id}`));
+const electWorker = new Worker<ElectJob>(
+  QUEUE.elect,
+  (job) =>
+    // Cross-region: lines are elected from the live patch's master+ boards and
+    // every board is assigned into them — region is null, like the other
+    // full-sweep stages.
+    withJobTracking('elect', null, (ctx) => runElect(job.data, ctx)),
+  // Concurrency 1: one full re-election per patch; two at once would contend on
+  // the same comp_lines rows and the same match_participants stamps.
+  { connection: bullConnection, concurrency: 1, lockDuration: LONG_LOCK },
+);
+
+electWorker.on('completed', (job) => console.log(`[elect] completed: ${job.id}`));
+electWorker.on('failed', (job, err) => console.log(`[elect] failed: ${job?.id} — ${err.message}`));
+electWorker.on('error', (err) => console.error('[elect] error:', err));
+
+trendTierWorker.on('completed', (job) => {
+  console.log(`[trend-tier] completed: ${job.id}`);
+  void advanceChain(QUEUE.trendTier, job.data?.setNumber);
+});
 trendTierWorker.on('failed', (job, err) =>
   console.log(`[trend-tier] failed: ${job?.id} — ${err.message}`),
 );
@@ -230,12 +262,18 @@ if (process.env.RUN_SCHEDULER === '1') {
 // run idle as a consumer. Run one pass with: RUN_CRAWL=1 npm run worker
 if (process.env.RUN_CRAWL === '1') {
   const q = makeQueue(QUEUE.ladderCrawl);
-  q.add('crawl', { platform: CRAWL.platform } satisfies LadderCrawlJob, {
-    jobId: 'boot-crawl',
-    removeOnComplete: true,
-  })
+  // One pass per configured platform. The jobId carries the platform, or the
+  // second add() would collide with the first and silently crawl only one.
+  Promise.all(
+    CRAWL.platforms.map((platform) =>
+      q.add('crawl', { platform } satisfies LadderCrawlJob, {
+        jobId: `boot-crawl:${platform}`,
+        removeOnComplete: true,
+      }),
+    ),
+  )
     .then(() => q.close())
-    .then(() => console.log(`[worker] enqueued a ladder-crawl pass for ${CRAWL.platform}`))
+    .then(() => console.log(`[worker] enqueued a ladder-crawl pass for ${CRAWL.platforms.join(', ')}`))
     .catch((e) => console.error('[worker] crawl enqueue failed:', e));
 }
 
@@ -287,6 +325,18 @@ if (process.env.RUN_TREND_TIER === '1' && allowDownstreamBoot) {
     .catch((e) => console.error('[worker] trend-tier enqueue failed:', e));
 }
 
+// Kick a single elect pass on boot, behind its own flag. Independent of the
+// other stages — it reads boards, not their output — so it needs no ordering
+// against cluster. Run with: RUN_ELECT=1 npm run worker
+if (process.env.RUN_ELECT === '1' && allowDownstreamBoot) {
+  const q = makeQueue(QUEUE.elect);
+  const setNumber = process.env.ELECT_SET ? Number(process.env.ELECT_SET) : undefined;
+  q.add('elect', { setNumber } satisfies ElectJob, { jobId: 'boot-elect', removeOnComplete: true })
+    .then(() => q.close())
+    .then(() => console.log('[worker] enqueued an elect pass'))
+    .catch((e) => console.error('[worker] elect enqueue failed:', e));
+}
+
 // Kick a single merge pass on boot, behind its own flag. Run cluster first.
 // Run with: RUN_MERGE=1 npm run worker
 if (process.env.RUN_MERGE === '1' && allowDownstreamBoot) {
@@ -310,6 +360,7 @@ async function shutdown(): Promise<void> {
     rollupWorker.close(),
     mergeWorker.close(),
     trendTierWorker.close(),
+    electWorker.close(),
   ]);
   await closeChain();
   process.exit(0);
@@ -318,8 +369,8 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 console.log(
-  '[worker] up — ladder-crawl + match-fetch + cluster + rollup + merge + trend-tier workers running' +
+  '[worker] up — ladder-crawl + match-fetch + cluster + rollup + merge + trend-tier + elect workers running' +
     (CHAIN_ENABLED
-      ? ' · chain: cluster → rollup → merge → trend-tier'
+      ? ' · chain: cluster → rollup → merge → trend-tier → elect'
       : ' · chain DISABLED (PIPELINE_CHAIN=false)'),
 );

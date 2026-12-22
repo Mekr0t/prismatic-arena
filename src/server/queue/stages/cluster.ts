@@ -34,6 +34,7 @@
 import { pool } from '@/lib/db';
 import type { PoolClient } from 'pg';
 import type { JobContext } from '../job-tracking';
+import { activeSets, ACTIVE_SET_DAYS } from '../active-sets';
 import { buildIdentity, isEmblemItem, type SigUnit } from '../comp-signature';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 
@@ -56,6 +57,9 @@ const SCAN_CHUNK = envInt(process.env.CLUSTER_SCAN_CHUNK, 25_000);
 // Rows per multi-row write statement. Large enough that the round-trip count is
 // negligible, small enough to keep any single statement's parameter arrays sane.
 const WRITE_CHUNK = envInt(process.env.CLUSTER_WRITE_CHUNK, 5_000);
+
+// Frozen sets are skipped — see queue/active-sets.ts for why, and for the
+// measurement that motivated it.
 
 interface PartRow {
   id: string; // bigint -> string over the wire
@@ -124,6 +128,7 @@ interface ScanResult {
 async function scanBoards(
   client: PoolClient,
   setNumber: number | undefined,
+  activeOnly: number[] | null,
   ctx: JobContext,
 ): Promise<ScanResult> {
   const costs = await loadCosts(client);
@@ -189,11 +194,12 @@ async function scanBoards(
         WHERE m.queue_id = $1
           AND m.set_number IS NOT NULL
           AND ($2::int IS NULL OR m.set_number = $2)
+          AND ($5::int[] IS NULL OR m.set_number = ANY($5::int[]))
           AND m.player_count = 8
           AND mp.id > $3::bigint
         ORDER BY mp.id
         LIMIT $4`,
-      [RANKED_TFT_QUEUE_ID, setNumber ?? null, cursor, SCAN_CHUNK],
+      [RANKED_TFT_QUEUE_ID, setNumber ?? null, cursor, SCAN_CHUNK, activeOnly],
     );
     const participants = partRes.rows;
     if (participants.length === 0) break;
@@ -314,7 +320,14 @@ export async function runCluster(job: ClusterJob, ctx: JobContext): Promise<void
   try {
     // 1 ─ Chunked scan: signature every in-scope board, keeping only distinct
     //     comp seeds and one (boardId, seedIdx) pair per clusterable board.
-    const scan = await scanBoards(client, job.setNumber, ctx);
+    // An explicit setNumber overrides the freshness filter — a manual re-cluster
+    // of an old set must still be possible.
+    const active = job.setNumber === undefined ? await activeSets(client) : null;
+    const activeOnly = active && active.length > 0 ? active : null;
+    if (activeOnly) {
+      console.log(`[cluster] active set(s) in the last ${ACTIVE_SET_DAYS()}d: ${activeOnly.join(', ')}`);
+    }
+    const scan = await scanBoards(client, job.setNumber, activeOnly, ctx);
     if (scan.boardsScanned === 0) {
       ctx.setItems(0);
       return;
@@ -342,8 +355,11 @@ export async function runCluster(job: ClusterJob, ctx: JobContext): Promise<void
             AND m.queue_id = $1
             AND m.set_number IS NOT NULL
             AND ($2::int IS NULL OR m.set_number = $2)
+            -- Scoped to the SAME set list as the scan. A frozen set must keep
+            -- its stamps: clearing what we do not re-stamp would un-cluster it.
+            AND ($3::int[] IS NULL OR m.set_number = ANY($3::int[]))
             AND mp.comp_id IS NOT NULL`,
-        [RANKED_TFT_QUEUE_ID, job.setNumber ?? null],
+        [RANKED_TFT_QUEUE_ID, job.setNumber ?? null, activeOnly],
       );
 
       const compIdBySeed = await upsertComps(client, scan.seeds);

@@ -9,6 +9,7 @@ import { keywordFor } from '@/lib/keywords';
 import { emblemGrantDescription, traitNameFromEmblem, EMBLEM_BONUSES } from '@/lib/emblems';
 import { lookupBinField } from '@/lib/bin-hash';
 import { traitValueIcons, traitDescriptionExtra } from '@/server/set-config';
+import { isAugmentId } from '@/server/item-filters';
 import type { StatIconKey } from '@/lib/stat-icons';
 
 // Community Dragon serves the canonical TFT catalog whose apiName fields match
@@ -543,7 +544,14 @@ async function main(): Promise<void> {
   const augments = augmentApiNames
     .map((n) => itemLookup.get(n))
     .filter((i): i is CDragonItem => !!i && !!i.name && !i.name.includes('@'));
-  const items = allItems.filter((i) => i.apiName && i.name && !/augment/i.test(i.apiName));
+  // EVERY set's augments list, not just this one's: `data.items` is the global
+  // pool, so an id is an augment if any set claims it. See `isAugmentId` for
+  // why the id alone cannot decide.
+  const augmentIds = new Set<string>();
+  for (const s of Object.values(data.setData ?? {})) {
+    for (const a of (s as { augments?: string[] }).augments ?? []) augmentIds.add(a);
+  }
+  const items = allItems.filter((i) => i.apiName && i.name && !isAugmentId(i.apiName, augmentIds));
   console.log(`Set ${setNumber} augments: ${augments.length}, global items: ${items.length}`);
 
   // Champion.traits are DISPLAY names; translate to trait apiNames so that
