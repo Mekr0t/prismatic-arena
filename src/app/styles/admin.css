@@ -173,6 +173,9 @@
 .usage-chart .baseline { stroke: var(--border); stroke-width: 1; }
 .usage-chart .bar-ok { fill: var(--accent); }
 .usage-chart .bar-err { fill: #d9624a; }
+.usage-chart .bar-auth { fill: #c678dd; }
+.usage-chart .bar-400 { fill: #f2c14e; }
+.usage-chart .bar-5xx { fill: #8b93a7; }
 .usage-chart .axis-label { fill: var(--text-dim); font-size: 10px; }
 
 .ops-legend {
@@ -186,6 +189,12 @@
 .ops-legend .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .ops-legend .dot-ok { background: var(--accent); }
 .ops-legend .dot-err { background: #d9624a; }
+.ops-legend .dot-auth { background: #c678dd; }
+.ops-legend .dot-400 { background: #f2c14e; }
+.ops-legend .dot-5xx { background: #8b93a7; }
+
+.ops-problems { display: flex; flex-direction: column; gap: 8px; }
+.ops-reason { overflow-wrap: anywhere; min-width: 240px; }
 
 .ops-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .ops-table th,
@@ -209,7 +218,6 @@
 
 .ops-health { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
 .ops-health-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 13px; }
-.ops-worker { margin-bottom: 18px; }
 .ops-health-row .mono { font-family: var(--font-mono, ui-monospace, monospace); }
 .ops-health-row .dim { color: var(--text-dim); }
 
