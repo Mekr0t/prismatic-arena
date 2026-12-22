@@ -149,7 +149,7 @@ export default function Library({ data }: { data: LibraryData }) {
 
       {tab === 'units' && (
         <div className="lib-filters">
-          {([null, 1, 2, 3, 4, 5] as (number | null)[]).map((c) => (
+          {[null, ...new Set(data.units.map(u => u.cost))].map((c) => (
             <button
               key={c ?? 'all'}
               className={`lib-filter-btn${costFilter === c ? ' on' : ''}`}

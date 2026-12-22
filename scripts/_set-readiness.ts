@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { loadDataDragon } from './ddragon';
 import {
   MIN_REAL_ROSTER,
   rosterSize,
@@ -155,6 +156,13 @@ async function abilityDataReport(
 
 (async () => {
   const arg = process.argv[2] ?? process.env.SET_NUMBER;
+  if (Number(arg) >= 19 && !process.env.TFT_DATA_URL && !process.env.TFT_DATA_FILE) {
+    const data = await loadDataDragon(Number(arg));
+    const roster = rosterSize(data.setData[0]);
+    if (roster < MIN_REAL_ROSTER) throw new Error('Incomplete Data Dragon roster');
+    console.log(`READY — Set ${arg}: ${roster} rostered (1–5 cost), ${data.setData[0].traits.length} traits`);
+    return;
+  }
   const [live, pbe] = await Promise.all([cdragon('latest'), cdragon('pbe')]);
 
   const entries = live.data.setData ?? [];

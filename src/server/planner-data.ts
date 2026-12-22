@@ -3,7 +3,7 @@ import { iconUrl } from '@/lib/icon-url';
 import type { PlannerData, PlannerUnit, PlannerTrait, PlannerItem, Breakpoint } from '@/lib/planner/core';
 import { COMPONENT_IDS, ITEM_JUNK, ITEM_NAME_JUNK, isArtifactItem } from './item-filters';
 import { currentSet } from './static-data';
-import { isSetItem, traitContribution } from './set-config';
+import { isSetItem, playableCost, traitContribution } from './set-config';
 import { traitNameFromEmblem } from '@/lib/emblems';
 
 const TEAMPLANNER_URL =
@@ -55,7 +55,7 @@ export async function getPlannerData(): Promise<PlannerData> {
       // it removes exactly those 11 and leaves all 74 real champions.
     .filter(
       (r) =>
-        r.cost != null && r.cost >= 1 && r.cost <= 5 && (r.trait_ids?.length ?? 0) > 0,
+        r.cost != null && playableCost(setNumber, r.cost) && (r.trait_ids?.length ?? 0) > 0,
     )
     .map((r) => {
       const traits = r.trait_ids ?? [];

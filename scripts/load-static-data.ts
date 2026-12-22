@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { Pool } from 'pg';
+import { loadDataDragon } from './ddragon';
 // The roster gate lives in its own module so this file and _set-readiness.ts
 // cannot disagree about when a set is loadable (this file self-runs on
 // import, so nothing can import the threshold FROM here).
@@ -73,6 +74,7 @@ interface CDragonSet {
   augments?: string[]; // apiNames of augments in this set
 }
 interface CDragonItem {
+  rarity?: string;
   apiName?: string; // e.g. "TFT_Item_BlueBuff"
   name?: string;
   icon?: string;
@@ -523,6 +525,8 @@ async function main(): Promise<void> {
     console.log(`Reading ${dataFile} ...`);
     const fs = await import('node:fs/promises');
     data = JSON.parse(await fs.readFile(dataFile, 'utf8')) as CDragonData;
+  } else if (overrideSet && overrideSet >= 19 && !process.env.TFT_DATA_URL) {
+    data = await loadDataDragon(overrideSet, true);
   } else {
     console.log(`Fetching ${TFT_DATA_URL} ...`);
     const res = await fetch(TFT_DATA_URL);
@@ -581,7 +585,24 @@ async function main(): Promise<void> {
 
     for (const t of traits) {
       if (!t.apiName || !t.name) continue;
-      const { intro, rowTexts } = buildTraitContent(t, setNumber);
+      const estimate = setNumber >= 19 && t.apiName !== 'DA_MysticInstrument19' && !t.effects?.length;
+      if (estimate) {
+        // Use only observed changes of active style, never a zero-unit placeholder.
+        // Match-v1 style values differ from static-data breakpoint colors.
+        const observed = await client.query<{ n: number; style: number }>(
+          `SELECT pt.num_units AS n, min(pt.active_style) AS style
+             FROM matches m JOIN match_participants p USING (match_id)
+             JOIN participant_traits pt ON pt.participant_id = p.id
+            WHERE m.set_number = $1 AND pt.trait_id = $2 AND pt.num_units > 0
+            GROUP BY pt.num_units HAVING min(pt.active_style) = max(pt.active_style)
+            ORDER BY pt.num_units`, [setNumber, t.apiName]);
+        const colors: Record<number, number> = { 1: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 6 };
+        t.effects = observed.rows.flatMap(({ n, style }, i, rows) =>
+          colors[style] && style !== rows[i - 1]?.style ? [{ minUnits: n, style: colors[style] }] : []);
+        console.warn('[data:load] observed thresholds for', t.apiName, t.effects);
+      }
+      const missingCurve = !!t.desc?.includes('<TFTCurveTable');
+      const { intro, rowTexts } = missingCurve ? { intro: null, rowTexts: [] } : buildTraitContent(t, setNumber);
       const breakpoints = (t.effects ?? []).map((e, i) => ({
         minUnits: e.minUnits ?? e.min ?? null,
         maxUnits: e.maxUnits ?? e.max ?? null,
@@ -595,9 +616,12 @@ async function main(): Promise<void> {
         `INSERT INTO traits (set_number, trait_id, name, description, breakpoints, icon_path)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (set_number, trait_id) DO UPDATE
-           SET name = EXCLUDED.name, description = EXCLUDED.description,
-               breakpoints = EXCLUDED.breakpoints, icon_path = EXCLUDED.icon_path`,
-        [setNumber, t.apiName, t.name, description, JSON.stringify(breakpoints), t.icon ?? null],
+           SET name = EXCLUDED.name,
+               description = CASE WHEN $7 THEN traits.description ELSE EXCLUDED.description END,
+               breakpoints = CASE WHEN $7 OR ($8 AND jsonb_array_length(traits.breakpoints) > 0)
+                 THEN traits.breakpoints ELSE EXCLUDED.breakpoints END,
+               icon_path = EXCLUDED.icon_path`,
+        [setNumber, t.apiName, t.name, description, JSON.stringify(breakpoints), t.icon ?? null, missingCurve, estimate],
       );
     }
 
@@ -608,10 +632,14 @@ async function main(): Promise<void> {
         `INSERT INTO units (set_number, character_id, name, cost, role, trait_ids, icon_path, ability_name, ability_desc, stats)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (set_number, character_id) DO UPDATE
-           SET name = EXCLUDED.name, cost = EXCLUDED.cost, role = EXCLUDED.role,
+           SET name = EXCLUDED.name, cost = EXCLUDED.cost,
+               role = COALESCE(EXCLUDED.role, CASE WHEN EXCLUDED.set_number >= 19 THEN units.role END),
                trait_ids = EXCLUDED.trait_ids, icon_path = EXCLUDED.icon_path,
-               ability_name = EXCLUDED.ability_name, ability_desc = EXCLUDED.ability_desc,
-               stats = EXCLUDED.stats`,
+               ability_name = COALESCE(EXCLUDED.ability_name, CASE WHEN EXCLUDED.set_number >= 19 THEN units.ability_name END),
+               ability_desc = COALESCE(EXCLUDED.ability_desc, CASE WHEN EXCLUDED.set_number >= 19 THEN units.ability_desc END),
+               stats = CASE WHEN EXCLUDED.set_number >= 19
+                 THEN COALESCE(units.stats, '{}'::jsonb) || COALESCE(EXCLUDED.stats, '{}'::jsonb)
+                 ELSE EXCLUDED.stats END`,
         [
           setNumber, c.apiName, c.name, c.cost ?? null, c.role ?? null, traitApis, c.tileIcon ?? c.icon ?? null,
           c.ability?.name ?? null,
@@ -640,8 +668,9 @@ async function main(): Promise<void> {
       const emblemKey = traitNameFromEmblem(it.name)?.toLowerCase();
       if (emblemKey && liveTraitNames.has(emblemKey)) emblemKeysInSet.add(emblemKey);
 
-      let description = resolveDesc(it.desc, it.effects);
-      if (!description) {
+      const missingCurve = !!it.desc?.includes('<TFTCurveTable');
+      let description = missingCurve ? null : resolveDesc(it.desc, it.effects);
+      if (!description && setNumber < 19) {
         const fallback = emblemGrantDescription(it.name, liveTraitNames);
         if (fallback) {
           description = fallback;
@@ -653,15 +682,16 @@ async function main(): Promise<void> {
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (set_number, item_id) DO UPDATE
            SET name = EXCLUDED.name, icon_path = EXCLUDED.icon_path,
-               composition = EXCLUDED.composition, description = EXCLUDED.description,
+               composition = EXCLUDED.composition,
+               description = CASE WHEN $8 THEN items.description ELSE EXCLUDED.description END,
                stats = EXCLUDED.stats`,
         [
           setNumber, it.apiName, it.name, it.icon ?? null, it.composition ?? [],
-          description, JSON.stringify(stats),
+          description, JSON.stringify(stats), missingCurve,
         ],
       );
     }
-    const strayBonuses = Object.keys(EMBLEM_BONUSES).filter((k) => !emblemKeysInSet.has(k));
+    const strayBonuses = setNumber === 18 ? Object.keys(EMBLEM_BONUSES).filter((k) => !emblemKeysInSet.has(k)) : [];
     if (strayBonuses.length) {
       console.warn(
         `[data:load] ${strayBonuses.length} EMBLEM_BONUSES key(s) match no emblem in set ` +
@@ -682,13 +712,14 @@ async function main(): Promise<void> {
     }
 
     for (const a of augments) {
-      const augTier = getRarity(a.icon ?? '');
+      const augTier = a.rarity ?? (setNumber >= 19 ? null : getRarity(a.icon ?? ''));
       await client.query(
         `INSERT INTO augments (set_number, augment_id, name, description, icon_path, tier)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (set_number, augment_id) DO UPDATE
            SET name = EXCLUDED.name, description = EXCLUDED.description,
-               icon_path = EXCLUDED.icon_path, tier = EXCLUDED.tier`,
+               icon_path = EXCLUDED.icon_path,
+               tier = COALESCE(EXCLUDED.tier, CASE WHEN EXCLUDED.set_number >= 19 THEN augments.tier END)`,
         [setNumber, a.apiName, a.name ?? a.apiName, resolveDesc(a.desc, a.effects), a.icon ?? null, augTier],
       );
     }
