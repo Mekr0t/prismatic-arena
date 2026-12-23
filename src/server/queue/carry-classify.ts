@@ -15,13 +15,12 @@
 //
 // Also classifies "hero augments" — an augment that turns an otherwise-support
 // tank into a second itemized carry. The eligible-champion list and the
-// damage-item pool are PER-SET curated knowledge (set-config.ts); callers
-// resolve them for the comp's set and pass them in, so this module stays pure
-// classification with no set awareness. A champ only counts as active on a
+// damage-item pool come from hero-rules.ts for Set 19 and set-config.ts for
+// legacy sets. A champ only counts as active on a
 // board where it is 3-star AND holds >= HERO_AUGMENT_MIN_DAMAGE_ITEMS of the
 // set's damage items. See classifyHeroAugments.
 
-import { COMPONENT_ITEMS } from '@/server/item-filters';
+import { COMPONENT_ITEMS, completedBuild } from '@/server/item-filters';
 
 const _num = (v: string | undefined, d: number) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 
@@ -44,21 +43,17 @@ const HERO_AUGMENT_RATE = _num(process.env.HERO_AUGMENT_RATE, CARRY_FULL_RATE);
 // Component items — excluded when counting "completed" items — are the shared
 // COMPONENT_ITEMS set from item-filters.ts (imported above).
 
-// ── Per-set knowledge lives in set-config.ts ──────────────────────────────────
-//
-// The hero-augment champion list and the damage-item pool are SET-SPECIFIC
-// curated knowledge (item apiNames are cross-set but their roles change per
-// set). Callers resolve them from `set-config.ts` for the comp's set and pass
-// them in — this module stays pure classification with no set awareness.
-
 // ── Public types ──────────────────────────────────────────────────────────────
 
 /**
  * One unit-item record from a single board.
  * Pass every copy of a unit (duplicate-copy augment) as separate rows with the
- * same boardId; the classifier picks the most-itemized copy automatically.
+ * same boardId. Carries use the most-itemized copy. Hero evidence checks
+ * each copy independently and only counts a qualifying board once.
  */
 export interface RawUnitItem {
+  star?: number | null;
+  patch?: string | null;
   boardId: number;      // match_participants.id
   characterId: string;
   items: string[];      // all item IDs equipped (may include components)
@@ -234,11 +229,9 @@ export interface HeroAugmentCarry {
 }
 
 /**
- * Classify hero-augment activity for one comp, restricted to the champs the
- * caller has already confirmed are 3-star in this comp's signature — being
- * 3-star is comp-wide (part of cluster identity), so that check belongs at
- * the call site, not here. This only measures the per-board, itemization-
- * dependent half of the condition.
+ * A line can include missed rerolls and duplicate copies. Require star and
+ * items on the same copy, count each board once, and keep misses in the denominator.
+ * Legacy sets without per-copy stars rely on the caller's signature filter.
  *
  * @param rows        Same raw rows classifyCarries takes.
  * @param totalBoards Total boards in the comp (denominator for rates).
@@ -252,33 +245,29 @@ export function classifyHeroAugments(
   totalBoards: number,
   eligibleIds: ReadonlySet<string>,
   damageItems: ReadonlySet<string>,
+  setNumber?: number,
 ): HeroAugmentCarry[] {
   if (totalBoards === 0 || rows.length === 0 || eligibleIds.size === 0) return [];
 
-  // Best (most-itemized) copy per board, per eligible champ only.
-  const bestPerBoard = new Map<number, Map<string, string[]>>();
+  const activeBoards = new Map<string, Set<number>>();
   for (const r of rows) {
     if (!eligibleIds.has(r.characterId)) continue;
-    const done = completed(r.items);
-    let byUnit = bestPerBoard.get(r.boardId);
-    if (!byUnit) { byUnit = new Map(); bestPerBoard.set(r.boardId, byUnit); }
-    const prev = byUnit.get(r.characterId);
-    if (!prev || done.length > prev.length) byUnit.set(r.characterId, done);
-  }
-
-  const activeBoards = new Map<string, number>();
-  for (const byUnit of bestPerBoard.values()) {
-    for (const [characterId, done] of byUnit) {
-      const damageCount = done.filter((id) => damageItems.has(id)).length;
-      if (damageCount >= HERO_AUGMENT_MIN_DAMAGE_ITEMS) {
-        activeBoards.set(characterId, (activeBoards.get(characterId) ?? 0) + 1);
-      }
-    }
+    if (setNumber === 19 && r.star !== 3) continue;
+    const done = completedBuild(r.items, HERO_AUGMENT_MIN_DAMAGE_ITEMS);
+    if (!done || done.filter(id => damageItems.has(id)).length < HERO_AUGMENT_MIN_DAMAGE_ITEMS) continue;
+    // This non-hero build was common specifically on 19.2b. Use the match's
+    // own patch, even when reprocessing historical boards after a patch change.
+    if (setNumber === 19 && r.patch === '19.2b' && r.characterId === 'DA_Renekton19' &&
+        done.length === 3 && done.filter(id => id === 'DA_AdaptiveHelm').length === 2 &&
+        done.includes('DA_HandOfJustice')) continue;
+    let boards = activeBoards.get(r.characterId);
+    if (!boards) activeBoards.set(r.characterId, boards = new Set());
+    boards.add(r.boardId);
   }
 
   const out: HeroAugmentCarry[] = [];
   for (const characterId of eligibleIds) {
-    const damageItemRate = (activeBoards.get(characterId) ?? 0) / totalBoards;
+    const damageItemRate = (activeBoards.get(characterId)?.size ?? 0) / totalBoards;
     out.push({ characterId, damageItemRate, isHeroAugment: damageItemRate >= HERO_AUGMENT_RATE });
   }
 

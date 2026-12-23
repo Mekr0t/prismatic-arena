@@ -103,12 +103,13 @@ export async function getLineDetail(
     name: string;
     slug: string;
     carries: string[];
+    hero_augment_unit: string | null;
     trait_id: string | null;
     core_units: string[];
     example_board: unknown;
     patch: string;
   }>(
-    `SELECT cl.id, cl.patch_id, cl.name, cl.slug, cl.carries, cl.trait_id, cl.core_units,
+    `SELECT cl.id, cl.patch_id, cl.name, cl.slug, cl.carries, cl.trait_id, cl.core_units, cl.hero_augment_unit,
             cl.example_board, p.patch, cl.set_number
        FROM comp_lines cl JOIN patches p ON p.id = cl.patch_id
       WHERE cl.id = $1`,
@@ -507,7 +508,7 @@ export async function getLineDetail(
       }),
       keyTraits,
       dupUnits: [],
-      heroAugmentUnit: null,
+      heroAugmentUnit: line.hero_augment_unit ? cat.unit(line.hero_augment_unit).name : null,
       gatedUnits: [],
       emblems: [],
     },

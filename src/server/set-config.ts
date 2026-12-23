@@ -237,6 +237,7 @@ export const SET_CONFIGS: Record<number, SetConfig> = {
   },
   19: {
     setNumber: 19,
+    // Hero eligibility and its separate item pool come from queue/hero-rules.ts.
     heroAugmentChampions: [], damageItems: [], augmentGatedUnits: [],
     mechanicItemPatterns: [], traitMultipliers: [], inferredVariants: [],
     traitValueIcons: {}, traitDescriptionExtra: {},

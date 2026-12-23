@@ -306,7 +306,9 @@ export function CompDetail({
               <span className="rr-tag tag-fast">Invader: {id.gatedUnits.join(', ')}</span>
             )}
             {id.heroAugmentUnit && (
-              <span className="rr-tag tag-reroll">{id.heroAugmentUnit} Hero Aug</span>
+              <span className="rr-tag tag-reroll" title="Hero augment inferred from star level and equipped items">
+                {id.heroAugmentUnit} Hero Aug
+              </span>
             )}
             {id.emblems.map((e) => (
               <span key={e.name} className="rr-tag tag-emblem">

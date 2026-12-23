@@ -52,7 +52,7 @@ function CompRow({ row, detailQuery }: { row: CompRowVM; detailQuery: string }) 
           </span>
         )}
         {row.identity.heroAugmentUnit && (
-          <span className="rr-tag tag-reroll" title="Hero-augment build">
+          <span className="rr-tag tag-reroll" title="Hero augment inferred from star level and equipped items">
             {row.identity.heroAugmentUnit} Hero Aug
           </span>
         )}

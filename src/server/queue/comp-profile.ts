@@ -30,6 +30,7 @@ import {
 } from './carry-classify';
 import { damageItems, heroAugmentChampions, augmentGatedUnits } from '@/server/set-config';
 import type { CompProfile } from './comp-merge';
+import type { HeroRules } from './hero-rules';
 
 const _num = (v: string | undefined, d: number) => {
   const n = Number(v);
@@ -87,6 +88,7 @@ export interface CompRowInput {
   statTotal: number;
   /** Per-board unit+item rows for this comp (one per board × unit × copy). */
   rawRows: RawUnitItem[];
+  heroRules?: HeroRules;
   /** Static unit cost lookup for this comp's set; 0 if unknown. */
   costOf: (characterId: string) => number;
   /** Worn trait-emblem item ids for this comp (parsed from the signature by the
@@ -200,13 +202,14 @@ export function buildCompProfile(input: CompRowInput): CompProfile {
   // — being 3-star is comp-wide, so that half of the gate is a set
   // intersection here; classifyHeroAugments checks the per-board itemization
   // half.
-  const heroChamps = heroAugmentChampions(setNumber);
+  const heroChamps = input.heroRules?.champions ?? heroAugmentChampions(setNumber);
   const heroAugmentEligible = new Set(threeStars.filter((id) => heroChamps.has(id)));
   const heroAugments = classifyHeroAugments(
     rawRows,
     totalBoards,
     heroAugmentEligible,
-    setDamageItems,
+    input.heroRules?.damage ?? setDamageItems,
+    setNumber,
   );
   const heroAugmentSig = heroAugments.find((h) => h.isHeroAugment)?.characterId ?? '';
 

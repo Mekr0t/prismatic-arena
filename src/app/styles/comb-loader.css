@@ -1,0 +1,34 @@
+/* Comb loader. The lobby lights up from 8th to 1st; when the data arrives the
+   rest leaves and the gold cell with the crown stays, centred. */
+.comb-loader {
+  display: inline-block;
+  line-height: 0;
+  opacity: 0;
+  animation: comb-in 160ms linear 250ms forwards; /* fast responses never flash it */
+}
+.comb-loader svg { display: block; width: 100%; height: auto; overflow: visible; }
+
+.comb-loader .cell {
+  opacity: .16;
+  animation: comb-cell 2.4s linear infinite backwards;
+  animation-delay: calc((8 - var(--place)) * 110ms + 250ms);
+  transition: transform 420ms cubic-bezier(.2, .7, .2, 1);
+}
+/* The loop animates the cell, the finish fades its paths, so each cell leaves
+   from whatever brightness it had at that moment. */
+.comb-loader .cell path { transition: opacity 260ms linear; }
+@keyframes comb-in { to { opacity: 1; } }
+@keyframes comb-cell {
+  0%, 60%, 100% { opacity: .16; }
+  8%, 48%       { opacity: 1; }
+}
+
+.comb-loader[data-done="true"] { opacity: 1; animation: none; }
+.comb-loader[data-done="true"] .cell:not(.first) path { opacity: 0; }
+.comb-loader[data-done="true"] .cell.first { animation: none; opacity: 1; transform: translate(152.81px, 37.81px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .comb-loader { opacity: 1; animation: none; }
+  .comb-loader .cell { animation: none; opacity: 1; }
+  .comb-loader .cell, .comb-loader .cell path { transition: none; }
+}

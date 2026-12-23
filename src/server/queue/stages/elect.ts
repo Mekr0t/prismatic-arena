@@ -24,6 +24,8 @@ import {
   type TraitBreakpoint,
 } from '../comp-centroid';
 import type { JobContext } from '../job-tracking';
+import { classifyHeroAugments, type RawUnitItem } from '../carry-classify';
+import { loadSet19HeroRules, type HeroRules } from '../hero-rules';
 
 // elect.ts — the presence-profile clustering stage (DESIGN-2026-09-02-clustering.md).
 //
@@ -76,6 +78,7 @@ interface ScannedBoard {
   tier: string | null;
   /** Units carrying ≥2 non-emblem items — the naming scheme's carry evidence. */
   itemised: string[];
+  heroRows?: RawUnitItem[];
   /** Per-unit star and RAW item ids, kept ONLY for the electing pass — the
    *  example board is built from those boards, and carrying this for all 250k
    *  boards of a patch would be the heap blow-up cluster.ts was rewritten to
@@ -218,6 +221,7 @@ async function scanBoards(
   tierFilter: string[] | null,
   ctx: JobContext,
   withDetail = false,
+  hero?: { rules: HeroRules; patch: string },
 ): Promise<ScannedBoard[]> {
   const out: ScannedBoard[] = [];
   let cursor = '0';
@@ -254,6 +258,7 @@ async function scanBoards(
       [ids],
     );
 
+    const heroRows = new Map<string, RawUnitItem[]>();
     const byPart = new Map<
       string,
       { units: Set<string>; itemised: Set<string>; detail?: Map<string, { star: number; items: string[] }> }
@@ -267,6 +272,12 @@ async function scanBoards(
       }
       e.units.add(row.character_id);
       const raw = row.item_ids ?? [];
+      if (hero && row.star_tier === 3 && hero.rules.champions.has(row.character_id)) {
+        const evidence = heroRows.get(row.participant_id) ?? [];
+        evidence.push({ boardId: Number(row.participant_id), characterId: row.character_id,
+          star: row.star_tier, items: raw, patch: hero.patch });
+        heroRows.set(row.participant_id, evidence);
+      }
       if (completedItems(raw).filter((it) => !isEmblemItem(it)).length >= 2) e.itemised.add(row.character_id);
       if (e.detail) {
         // A duplicate copy is still one unit; keep the best-equipped, then the
@@ -289,6 +300,7 @@ async function scanBoards(
         region: p.region,
         tier: p.tier,
         itemised: [...e.itemised],
+        heroRows: heroRows.get(p.id),
         detail: e.detail,
       });
     }
@@ -364,12 +376,13 @@ function matchOntoExisting(
 interface PatchScope {
   set_number: number;
   patch_id: number;
+  patch: string;
   needs_elect: boolean;
   /** Row version when the patch was picked up — see clearElectFlag. */
   version: string;
 }
 
-const SCOPE_COLUMNS = `p.set_number, p.id AS patch_id, p.needs_elect, p.xmin::text AS version`;
+const SCOPE_COLUMNS = `p.set_number, p.id AS patch_id, p.patch, p.needs_elect, p.xmin::text AS version`;
 
 /** line_stats for one patch, rebuilt from the stamps on its boards. Keyed by
  *  DISJOINT tier; the read path sums the tiers a cumulative scope covers,
@@ -435,7 +448,10 @@ async function electPatch(client: PoolClient, scope: PatchScope, ctx: JobContext
   // 1 ─ ELECT from the top of the ladder only.
   const electFloor = tiersAtOrAbove(ELECT_FLOOR);
   if (electFloor.length === 0) throw new Error(`ELECT_TIER_FLOOR is not a tier: ${ELECT_FLOOR}`);
-  const electing = await scanBoards(client, patchId, costs, electFloor, ctx, true);
+  // The scope's own patch, not the current one: a re-elected older patch has to
+  // meet the rule exceptions that applied when its boards were played.
+  const hero = setNumber === 19 ? { rules: await loadSet19HeroRules(client), patch: scope.patch } : undefined;
+  const electing = await scanBoards(client, patchId, costs, electFloor, ctx, true, hero);
   if (electing.length < MIN_ELECT_BOARDS) {
     console.log(
       `[elect] only ${electing.length} ${ELECT_FLOOR}+ boards on patch ${patchId} ` +
@@ -484,11 +500,19 @@ async function electPatch(client: PoolClient, scope: PatchScope, ctx: JobContext
 
   // The name's own components, stored so the read path renders exactly what
   // the line is called rather than re-deriving them and risking disagreement.
-  const display = res.centroids.map((_, i) => ({
-    carries: parts[i].carryIds,
-    traitId: parts[i].traitId,
-    exampleBoard: JSON.stringify(exampleBoards[i]),
-  }));
+  const display = res.centroids.map((c, i) => {
+    const members = electedMembers.get(c.index) ?? [];
+    const heroUnit = hero ? classifyHeroAugments(
+      members.flatMap(b => b.heroRows ?? []), members.length,
+      hero.rules.champions, hero.rules.damage, setNumber,
+    ).find(h => h.isHeroAugment)?.characterId : undefined;
+    return {
+      carries: parts[i].carryIds,
+      traitId: parts[i].traitId,
+      exampleBoard: JSON.stringify(exampleBoards[i]),
+      heroUnit: heroUnit ?? null,
+    };
+  });
 
   // 3 ─ Assign EVERY board on the patch, at every tier, into the frozen lines.
   const all = await scanBoards(client, patchId, costs, null, ctx);
@@ -522,10 +546,10 @@ async function electPatch(client: PoolClient, scope: PatchScope, ctx: JobContext
           `UPDATE comp_lines
               SET core_units = $2, profile = $3::jsonb, name = $4, slug = $5,
                   elected_boards = $6, carries = $7, trait_id = $8,
-                  example_board = $9::jsonb, computed_at = now()
+                  example_board = $9::jsonb, hero_augment_unit = $10, computed_at = now()
             WHERE id = $1`,
           [existingId, core, profile, names[i], slug, boards,
-           display[i].carries, display[i].traitId, display[i].exampleBoard],
+           display[i].carries, display[i].traitId, display[i].exampleBoard, display[i].heroUnit],
         );
         lineIdByIndex[i] = existingId;
       } else {
@@ -536,11 +560,11 @@ async function electPatch(client: PoolClient, scope: PatchScope, ctx: JobContext
         const ins = await client.query<{ id: number }>(
           `INSERT INTO comp_lines
              (set_number, patch_id, core_units, profile, name, slug, elected_boards,
-              carries, trait_id, example_board)
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb)
+              carries, trait_id, example_board, hero_augment_unit)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11)
            RETURNING id`,
           [setNumber, patchId, core, profile, names[i], slug, boards,
-           display[i].carries, display[i].traitId, display[i].exampleBoard],
+           display[i].carries, display[i].traitId, display[i].exampleBoard, display[i].heroUnit],
         );
         lineIdByIndex[i] = ins.rows[0].id;
       }

@@ -29,6 +29,7 @@ import { buildCompProfile, buildTailProfile } from '../comp-profile';
 import { mergeComps, makeTailAssigner, type CompProfile } from '../comp-merge';
 import { emblemsFromSignature } from '../comp-signature';
 import type { RawUnitItem } from '../carry-classify';
+import { loadSet19HeroRules } from '../hero-rules';
 import { RANKED_TFT_QUEUE_ID } from '@/config/queue-ids';
 
 // TFT Ranked queue id — keep Double Up / Hyper Roll / normals out.
@@ -278,6 +279,7 @@ export async function loadCompProfiles(
   if (compRes.rows.length === 0) return [];
 
   const compIds = compRes.rows.map((r) => r.id);
+  const heroRules = compRes.rows.some(r => r.set_number === 19) ? await loadSet19HeroRules(client) : undefined;
 
   // ── 2. Bulk-fetch all boards' unit+item data for these comps. ──────────────
   // One row per (board × unit × copy). carry-classify handles copy dedup. Now
@@ -285,15 +287,19 @@ export async function loadCompProfiles(
   const unitRes = await client.query<{
     comp_id: number;
     board_id: string;   // bigint → string
+    star_tier: number | null;
+    patch: string | null;
     character_id: string;
     item_ids: string[];
   }>(
     `SELECT mp.comp_id,
             mp.id       AS board_id,
+            pu.star_tier, p.patch,
             pu.character_id,
             pu.item_ids
        FROM match_participants mp
        JOIN matches m ON m.match_id = mp.match_id
+       LEFT JOIN patches p ON p.id = m.patch_id
        JOIN participant_units pu ON pu.participant_id = mp.id
       WHERE mp.comp_id = ANY($1::int[])
         AND m.queue_id = $2`,
@@ -309,7 +315,8 @@ export async function loadCompProfiles(
   for (const r of unitRes.rows) {
     let arr = rawByComp.get(r.comp_id);
     if (!arr) { arr = []; rawByComp.set(r.comp_id, arr); }
-    arr.push({ boardId: Number(r.board_id), characterId: r.character_id, items: r.item_ids });
+    arr.push({ boardId: Number(r.board_id), characterId: r.character_id, items: r.item_ids,
+      star: r.star_tier, patch: r.patch });
   }
 
   return compRes.rows.map((row) =>
@@ -321,6 +328,7 @@ export async function loadCompProfiles(
       threeStars: row.carries.map((c) => c.character_id),
       statTotal: Number(row.board_count),
       rawRows: rawByComp.get(row.id) ?? [],
+      heroRules: row.set_number === 19 ? heroRules : undefined,
       costOf: (id) => costBySetUnit.get(`${row.set_number}:${id}`) ?? 0,
       emblems: emblemsFromSignature(row.signature),
       avgLevel: avgLevels.get(row.id) ?? 0,
